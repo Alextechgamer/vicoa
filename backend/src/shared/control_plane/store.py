@@ -45,6 +45,12 @@ CRITICAL_PCT = 15
 MIN_ADVANTAGE_PCT = 10
 STALE_HOURS = 6
 LIVE_AGENT_CONTROL_DB = Path("/opt/agent-control/state/agent-control.db")
+# Portable clamp-at-zero decrement. Two-argument MAX is a scalar only in
+# SQLite; PostgreSQL rejects it and aborts the whole transaction.
+RELEASE_SLOT_SQL = (
+    "UPDATE accounts SET active_workers="
+    "CASE WHEN active_workers > 0 THEN active_workers - 1 ELSE 0 END WHERE id=?"
+)
 
 
 class ControlPlaneError(Exception):
@@ -730,7 +736,7 @@ class ControlPlane:
             if account is None or not account["enabled"] or account["drained"] or account["constrained"]:
                 raise ControlPlaneError("account", "account is not eligible to continue work")
             if task["account_id"] and task["account_id"] != account_id:
-                db.execute("UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?", (task["account_id"],))
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
                 db.execute("UPDATE accounts SET active_workers=active_workers+1 WHERE id=?", (account_id,))
             self._touch(db, task_id, account_id=account_id, session_id=session_id, heartbeat_at=_now())
             self._event(db, task_id, f"continued on {account_id} session {session_id}")
@@ -773,10 +779,7 @@ class ControlPlane:
                 raise ControlPlaneError("state", "the source session is not active")
             self._touch(db, task_id, worker_status="interrupted", stale=0, heartbeat_at=_now())
             if task["account_id"]:
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             emit(
                 db,
                 self,
@@ -828,10 +831,7 @@ class ControlPlane:
                 worker_output=redact(output),
             )
             if task["account_id"]:
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             self._event(db, task_id, "worker finished; verification still pending; dependencies stay locked")
         return self.task(task_id)
 
@@ -1048,10 +1048,7 @@ class ControlPlane:
             task = self._task(db, task_id)
             self._touch(db, task_id, worker_status="interrupted", stale=1)
             if task["account_id"] and task["worker_status"] == "running":
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             self._event(db, task_id, "worker crashed; evidence retained")
         self._auto_handoff([task_id], "crash")
         return self.task(task_id)
