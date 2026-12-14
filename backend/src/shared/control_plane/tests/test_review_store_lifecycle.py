@@ -15,7 +15,7 @@ import pytest
 
 from shared.control_plane import knowledge as knowledge_module
 from shared.control_plane import store as store_module
-from shared.control_plane.store import ControlPlane, ControlPlaneError
+from shared.control_plane.store import ControlPlane
 
 
 def _postgres_like_plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ControlPlane:
