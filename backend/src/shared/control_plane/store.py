@@ -49,6 +49,12 @@ LIVE_WORKER_STATES = frozenset({"running", "needs_input"})
 # A sent steer stays in flight, blocking later messages, until it is
 # acknowledged, failed back to the queue, or this lease runs out.
 DELIVERY_LEASE_SECONDS = 300
+VERIFIABLE_STATES = frozenset({"pending", "revision_required", "passed"})
+FILE_CHECKS = frozenset({"file_exists", "file_contains", "file_equals", "file_size", "file_sha256"})
+GIT_CHECKS = frozenset({"git_changed", "git_changed_path", "git_diff_nonempty"})
+OUTPUT_CHECKS = frozenset({"worker_output", "output_contains"})
+WORKTREE_CHECKS = FILE_CHECKS | GIT_CHECKS | {"command"}
+CHECK_TYPES = WORKTREE_CHECKS | OUTPUT_CHECKS
 # Portable clamp-at-zero decrement. Two-argument MAX is a scalar only in
 # SQLite; PostgreSQL rejects it and aborts the whole transaction.
 RELEASE_SLOT_SQL = (
@@ -753,7 +759,15 @@ class ControlPlane:
             )
         return False
 
-    def start_task(self, task_id: int, *, account_id: str, session_id: str, override_reason: str = "") -> dict[str, Any]:
+    def start_task(
+        self,
+        task_id: int,
+        *,
+        account_id: str,
+        session_id: str,
+        override_reason: str = "",
+        base_ref: str = "",
+    ) -> dict[str, Any]:
         with self._conn() as db:
             task = self._task(db, task_id)
             self._guard(task, "resume", override_reason=override_reason)
@@ -795,10 +809,11 @@ class ControlPlane:
                 """
                 UPDATE tasks
                 SET worker_status='running', account_id=?, session_id=?, stale=0,
-                    heartbeat_at=?, updated_at=?
+                    heartbeat_at=?, updated_at=?,
+                    base_ref=CASE WHEN base_ref = '' THEN ? ELSE base_ref END
                 WHERE id=? AND worker_status NOT IN ('running', 'needs_input')
                 """,
-                (account_id, session_id, _now(), _now(), task_id),
+                (account_id, session_id, _now(), _now(), base_ref, task_id),
             )
             if claimed.rowcount != 1:
                 raise ControlPlaneError("claimed", "the task is already claimed by another worker session")
@@ -969,7 +984,7 @@ class ControlPlane:
                 verification_status="pending",
                 worktree_path=worktree_path,
                 branch=branch,
-                base_ref=base_ref,
+                base_ref=base_ref or task["base_ref"],
                 worker_output=redact(output),
             )
             if task["account_id"]:
@@ -985,8 +1000,7 @@ class ControlPlane:
         worktree: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        if not checks:
-            raise ControlPlaneError("rejected", "at least one verification check is required")
+        validate_checks(checks)
         with self._conn() as db:
             task = self._task(db, task_id)
             if task["verification_status"] == "passed" and not force:
@@ -1002,16 +1016,25 @@ class ControlPlane:
                     "verification_status": "passed",
                     "evidence": json.loads(prior["evidence_json"]) if prior else {},
                 }
-            root = Path(worktree or task["worktree_path"])
-            if not root.is_dir():
-                raise ControlPlaneError("worktree", "verification worktree does not exist")
+            if task["worker_status"] != "candidate_complete" or task["verification_status"] not in VERIFIABLE_STATES:
+                raise ControlPlaneError(
+                    "state", "verification needs a completed worker attempt for this task"
+                )
+            root: Path | None = None
+            if any(check["type"] in WORKTREE_CHECKS for check in checks):
+                raw = str(worktree or task["worktree_path"] or "")
+                root = Path(raw) if raw else None
+                if root is None or not root.is_absolute() or not root.is_dir():
+                    raise ControlPlaneError(
+                        "worktree", "file, git and command checks need the task's existing worktree"
+                    )
             try:
                 results = [_run_check(root, task, check) for check in checks]
             except ValueError as exc:
                 raise ControlPlaneError("rejected", str(exc)) from exc
             passed = all(item["passed"] for item in results)
             status = "passed" if passed else "revision_required"
-            evidence = {"checks": results, "worktree": str(root), "idempotent": False}
+            evidence = {"checks": results, "worktree": "" if root is None else str(root), "idempotent": False}
             db.execute(
                 "INSERT INTO verifications(task_id, status, evidence_json, created_at) VALUES(?,?,?,?)",
                 (task_id, status, _json(evidence), _now()),
@@ -1631,8 +1654,7 @@ class ControlPlane:
         return {"stopped": stopped, "attention": attention, "retried": retried, "loop": False}
 
     def retry_verification(self, task_id: int, checks: list[dict[str, Any]]) -> dict[str, Any]:
-        if not checks:
-            raise ControlPlaneError("rejected", "at least one verification check is required")
+        validate_checks(checks)
         task = self.task(task_id)
         invalid_prior_pass = False
         if task["verification_status"] == "passed":
@@ -2065,8 +2087,70 @@ def validate_plan(specs: Any) -> list[dict[str, Any]]:
     return plan
 
 
-def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str, Any]:
+def validate_checks(checks: Any) -> None:
+    """Reject a malformed verification request before any state changes."""
+    if not isinstance(checks, list) or not checks:
+        raise ControlPlaneError("rejected", "at least one verification check is required")
+    for index, check in enumerate(checks):
+        error = _check_error(check)
+        if error:
+            raise ControlPlaneError("rejected", f"check {index}: {error}")
+
+
+def _check_error(check: Any) -> str:
+    if not isinstance(check, dict):
+        return "a check must be an object"
     kind = check.get("type")
+    if kind not in CHECK_TYPES:
+        return f"unknown check type {kind!r}"
+    if kind in FILE_CHECKS or kind in {"git_changed", "git_changed_path"}:
+        path = check.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return f"{kind}.path must be a non-empty relative path"
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            return f"{kind}.path must stay inside the worktree"
+    if kind == "file_contains":
+        text = check.get("text")
+        if not isinstance(text, str) or not text:
+            return "file_contains.text must be a non-empty string"
+    if kind == "file_equals" and not isinstance(check.get("text"), str):
+        return "file_equals.text must be a string"
+    if kind == "file_size":
+        expected = check.get("bytes")
+        if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+            return "file_size.bytes must be a non-negative integer"
+    if kind == "file_sha256" and re.fullmatch(r"[0-9a-f]{64}", str(check.get("sha256") or "").lower()) is None:
+        return "file_sha256.sha256 must be 64 lowercase hex characters"
+    if kind in OUTPUT_CHECKS:
+        contains = check.get("contains")
+        if not isinstance(contains, str) or not contains:
+            return f"{kind}.contains must be a non-empty string"
+    if kind == "command":
+        argv = check.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(part, str) for part in argv):
+            return "command.argv must be a non-empty string list"
+    return ""
+
+
+def current_commit(root: str | Path) -> str:
+    """Return the commit checked out in ``root``, or "" when it is not a git tree."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _run_check(root: Path | None, task: sqlite3.Row, check: dict[str, Any]) -> dict[str, Any]:
+    kind = check.get("type")
+    if kind in WORKTREE_CHECKS and root is None:
+        raise ValueError(f"{kind} needs a worktree")
     try:
         if kind == "file_exists":
             path = _safe(root, str(check.get("path") or ""))
@@ -2074,7 +2158,9 @@ def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str
             return {"type": kind, "passed": passed, "summary": f"exists={passed}"}
         if kind == "file_contains":
             path = _safe(root, str(check.get("path") or ""))
-            expected = str(check.get("text") or "")
+            expected = check.get("text")
+            if not isinstance(expected, str) or not expected:
+                raise ValueError("file_contains.text must be a non-empty string")
             if not path.is_file():
                 return {"type": kind, "passed": False, "summary": "missing file"}
             passed = expected in path.read_text()
@@ -2120,9 +2206,14 @@ def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str
             return changed
         if kind == "command":
             return _command(root, check)
-        if kind in {"worker_output", "output_contains"}:
-            expected = str(check.get("contains") or "")
-            passed = expected in (task["worker_output"] or "")
+        if kind in OUTPUT_CHECKS:
+            expected = check.get("contains")
+            if not isinstance(expected, str) or not expected:
+                raise ValueError(f"{kind}.contains must be a non-empty string")
+            actual = task["worker_output"] or ""
+            if not actual:
+                return {"type": kind, "passed": False, "summary": "no worker output recorded"}
+            passed = expected in actual
             return {"type": kind, "passed": passed, "summary": f"output_contains={passed}"}
         return {"type": str(kind), "passed": False, "summary": "unknown check"}
     except OSError as exc:
@@ -2140,7 +2231,6 @@ def _safe(root: Path, relative: str) -> Path:
 
 def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]:
     _safe(root, relative)
-    base = task["base_ref"] or "HEAD"
     proc = subprocess.run(
         ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", relative],
         capture_output=True,
@@ -2150,7 +2240,14 @@ def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]
     )
     if proc.returncode != 0:
         return {"type": "git_changed", "passed": False, "summary": "git status failed"}
-    dirty = bool(proc.stdout.strip())
+    if proc.stdout.strip():
+        return {"type": "git_changed", "passed": True, "summary": "changed=True"}
+    # A clean tree can still hold committed work, so compare with the commit
+    # recorded when the worker launched. Without one, say so rather than
+    # reporting "unchanged".
+    base = task["base_ref"] or ""
+    if not base:
+        return {"type": "git_changed", "passed": False, "summary": "base commit unknown"}
     diff = subprocess.run(
         ["git", "-C", str(root), "diff", "--name-only", base, "--", relative],
         capture_output=True,
@@ -2158,7 +2255,9 @@ def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]
         timeout=15,
         check=False,
     )
-    changed = dirty or bool((diff.stdout or "").strip())
+    if diff.returncode != 0:
+        return {"type": "git_changed", "passed": False, "summary": "git diff against base failed"}
+    changed = bool((diff.stdout or "").strip())
     return {"type": "git_changed", "passed": changed, "summary": f"changed={changed}"}
 
 

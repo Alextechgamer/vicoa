@@ -303,7 +303,8 @@ class VicoaMcp:
 
     async def finish_worker(self, task_id: int, checks: list[dict[str, Any]]) -> dict[str, Any]:
         task = _task_or_refuse(self.plane, task_id)
-        worker = self.workers.get(int(task_id))
+        key = int(task_id)
+        worker = self.workers.get(key)
         if worker is None:
             if task["worker_status"] != "candidate_complete":
                 raise ToolError("state: no active or completed MCP-owned worker")
@@ -311,19 +312,24 @@ class VicoaMcp:
             if job.get("manager_id") != controller_id():
                 raise ToolError("refused: completed task is not owned by this controller")
             try:
-                verified = self.plane.retry_verification(int(task_id), checks)
+                verified = self.plane.retry_verification(key, checks)
                 return _public(
-                    {"task": self.plane.task(int(task_id)), "verification": verified}
+                    {"task": self.plane.task(key), "verification": verified}
                 )
             except ControlPlaneError as exc:
                 _fail(exc)
         try:
-            result = await worker.finish(checks, output="completed through ChatGPT Vicoa MCP")
+            # The worker's own final message is the output that output checks
+            # are verified against.
+            result = await worker.finish(checks)
             return _public(result)
         except ControlPlaneError as exc:
             _fail(exc)
         finally:
-            self.workers.pop(int(task_id), None)
+            # Keep the handle while the session is still open, e.g. after a
+            # rejected request, so the worker stays tracked and retryable.
+            if worker.session is None and self.workers.get(key) is worker:
+                self.workers.pop(key, None)
 
     def patch_task_prefs(self, task_id: int, fields: dict[str, str]) -> dict[str, Any]:
         _task_or_refuse(self.plane, task_id)

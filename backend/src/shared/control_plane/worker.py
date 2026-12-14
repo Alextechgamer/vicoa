@@ -15,7 +15,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from .store import LIVE_AGENT_CONTROL_DB, ControlPlane, ControlPlaneError
+from .store import LIVE_AGENT_CONTROL_DB, ControlPlane, ControlPlaneError, current_commit
 
 LIVE_RUNTIME_HOMES = {
     "/home/agentctl/runtimes/agy-1",
@@ -48,6 +48,7 @@ class LocalWorker:
             task_id,
             account_id=account_id,
             session_id=session_id,
+            base_ref=current_commit(worktree),
         )
         if started["worker_status"] != "running":
             raise ControlPlaneError("state", "worker did not enter running")

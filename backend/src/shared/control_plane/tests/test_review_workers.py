@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, ClassVar
@@ -140,40 +141,6 @@ def test_failed_transport_retries_the_same_message_first(tmp_path: Path) -> None
     asyncio.run(run())
 
 
-def test_failed_continuation_keeps_its_handoff(tmp_path: Path) -> None:  # R216
-    async def run() -> None:
-        cp, repo = _plane(tmp_path, max_workers=1)
-        task_id = _task(cp, repo, "handoff")
-        blocker = _task(cp, repo, "blocker")
-        runner = _worker(cp, task_id, repo)
-        session_a = (await runner.start(account_id=ACCOUNT))["session_id"]
-        prepared = await runner.prepare_rollover(used_tokens=100, budget_tokens=120)
-        packet_id = int(prepared["packet_id"])
-        assert _active(cp) == 0
-
-        # Another worker takes the only slot while Session B is launching.
-        StubSession.on_start = lambda: cp.start_task(blocker, account_id=ACCOUNT, session_id="blocker")
-        with pytest.raises(ControlPlaneError) as full:
-            await runner.resume_pending(preferred_account=ACCOUNT)
-        assert full.value.code == "capacity"
-        StubSession.on_start = None
-        assert cp.knowledge.handoff(packet_id)["status"] == "validated"
-        assert cp.knowledge.pending_handoff(task_id)["id"] == packet_id
-
-        cp.complete_worker(blocker, output="blocker done")
-        assert _active(cp) == 0
-        resumed = await runner.resume_pending(preferred_account=ACCOUNT)
-        packet = cp.knowledge.handoff(packet_id)
-        assert packet["status"] == "resumed"
-        assert packet["to_session_id"] == resumed["session_id"]
-        lineage = cp.knowledge.sessions(task_id)
-        assert [row["handoff_id"] for row in lineage].count(packet_id) == 1
-        assert lineage[0]["session_id"] == session_a
-        assert _active(cp) == 1
-
-    asyncio.run(run())
-
-
 def test_concurrent_starts_launch_one_worker(tmp_path: Path) -> None:  # R061
     async def run() -> None:
         cp, repo = _plane(tmp_path, max_workers=2)
@@ -231,5 +198,135 @@ def test_context_failure_after_claim_leaves_no_phantom(tmp_path: Path, monkeypat
         assert task["startable"] is True
         assert _active(cp) == 0
         assert [row["status"] for row in cp.knowledge.sessions(task_id)] == ["failed"]
+
+    asyncio.run(run())
+
+
+def test_failed_continuation_keeps_its_handoff(tmp_path: Path) -> None:  # R216
+    async def run() -> None:
+        cp, repo = _plane(tmp_path, max_workers=1)
+        task_id = _task(cp, repo, "handoff")
+        blocker = _task(cp, repo, "blocker")
+        runner = _worker(cp, task_id, repo)
+        session_a = (await runner.start(account_id=ACCOUNT))["session_id"]
+        prepared = await runner.prepare_rollover(used_tokens=100, budget_tokens=120)
+        packet_id = int(prepared["packet_id"])
+        assert _active(cp) == 0
+
+        # Another worker takes the only slot while Session B is launching.
+        StubSession.on_start = lambda: cp.start_task(blocker, account_id=ACCOUNT, session_id="blocker")
+        with pytest.raises(ControlPlaneError) as full:
+            await runner.resume_pending(preferred_account=ACCOUNT)
+        assert full.value.code == "capacity"
+        StubSession.on_start = None
+        assert cp.knowledge.handoff(packet_id)["status"] == "validated"
+        assert cp.knowledge.pending_handoff(task_id)["id"] == packet_id
+
+        cp.complete_worker(blocker, output="blocker done")
+        assert _active(cp) == 0
+        resumed = await runner.resume_pending(preferred_account=ACCOUNT)
+        packet = cp.knowledge.handoff(packet_id)
+        assert packet["status"] == "resumed"
+        assert packet["to_session_id"] == resumed["session_id"]
+        lineage = cp.knowledge.sessions(task_id)
+        assert [row["handoff_id"] for row in lineage].count(packet_id) == 1
+        assert lineage[0]["session_id"] == session_a
+        assert _active(cp) == 1
+
+    asyncio.run(run())
+
+
+def test_rejected_finish_keeps_the_worker_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R217
+    async def run() -> None:
+        cp, repo = _plane(tmp_path)
+        task_id = _task(cp, repo, "finish", prompt="answer please")
+        adapter = _adapter(cp, monkeypatch)
+        await adapter.start_worker(task_id)
+        session = StubSession.starts[0]
+        with pytest.raises(ToolError, match="rejected"):
+            await adapter.finish_worker(task_id, [{"type": "file_contains", "path": "x.txt"}])
+        assert task_id in adapter.workers
+        assert cp.task(task_id)["worker_status"] == "running"
+        assert session.close_calls == 0
+        assert _active(cp) == 1
+
+        result = await adapter.finish_worker(task_id, [{"type": "output_contains", "contains": "answer please"}])
+        assert result["verification"]["verification_status"] == "passed"
+        assert session.close_calls == 1
+        assert task_id not in adapter.workers
+        assert _active(cp) == 0
+
+    asyncio.run(run())
+
+
+def test_verification_error_after_completion_closes_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R217
+    async def run() -> None:
+        cp, repo = _plane(tmp_path)
+        task_id = _task(cp, repo, "vanished")
+        adapter = _adapter(cp, monkeypatch)
+        await adapter.start_worker(task_id)
+        session = StubSession.starts[0]
+        shutil.rmtree(repo)
+        with pytest.raises(ToolError, match="worktree"):
+            await adapter.finish_worker(task_id, [{"type": "file_exists", "path": "x.txt"}])
+        assert session.close_calls == 1
+        assert [row["status"] for row in cp.knowledge.sessions(task_id)] == ["completed"]
+        task = cp.task(task_id)
+        assert (task["worker_status"], task["verification_status"]) == ("candidate_complete", "pending")
+        assert _active(cp) == 0
+        assert task_id not in adapter.workers
+
+    asyncio.run(run())
+
+
+def test_output_checks_use_the_workers_own_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R219
+    async def run() -> None:
+        cp, repo = _plane(tmp_path)
+        adapter = _adapter(cp, monkeypatch)
+        real = _task(cp, repo, "real", prompt="unique-4711")
+        await adapter.start_worker(real)
+        passed = await adapter.finish_worker(real, [{"type": "output_contains", "contains": "unique-4711"}])
+        assert passed["verification"]["verification_status"] == "passed"
+        assert "WORKER-ANSWER<unique-4711>" in cp.task(real)["worker_output"]
+
+        label = _task(cp, repo, "label", prompt="something else")
+        await adapter.start_worker(label)
+        failed = await adapter.finish_worker(
+            label, [{"type": "output_contains", "contains": "completed through ChatGPT Vicoa MCP"}]
+        )
+        assert failed["verification"]["verification_status"] == "revision_required"
+
+    asyncio.run(run())
+
+
+def test_no_output_makes_output_checks_unsupported(tmp_path: Path) -> None:  # R219
+    async def run() -> None:
+        cp, repo = _plane(tmp_path)
+        task_id = _task(cp, repo, "silent")
+        runner = _worker(cp, task_id, repo)
+        await runner.start(account_id=ACCOUNT)
+        with pytest.raises(ControlPlaneError) as unsupported:
+            await runner.finish([{"type": "output_contains", "contains": "anything"}])
+        assert unsupported.value.code == "unsupported_check"
+        assert cp.task(task_id)["worker_status"] == "running"
+
+    asyncio.run(run())
+
+
+def test_committed_worker_change_passes_git_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R222
+    async def run() -> None:
+        cp, repo = _plane(tmp_path, git=True)
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        task_id = _task(cp, repo, "commit", prompt="COMMIT the feature")
+        adapter = _adapter(cp, monkeypatch)
+        await adapter.start_worker(task_id)
+        assert cp.task(task_id)["base_ref"] == base
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+        assert status == ""
+        result = await adapter.finish_worker(
+            task_id,
+            [{"type": "git_changed_path", "path": "feature.txt"}, {"type": "git_diff_nonempty"}],
+        )
+        assert result["verification"]["verification_status"] == "passed"
 
     asyncio.run(run())

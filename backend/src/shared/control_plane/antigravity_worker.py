@@ -18,7 +18,7 @@ from integrations.headless.antigravity.session import AntigravitySession
 
 from .continuation import LEGACY_ACCOUNTS, render_pack, rollover_due
 from .knowledge import emit, estimate_tokens
-from .store import ControlPlane, ControlPlaneError
+from .store import OUTPUT_CHECKS, ControlPlane, ControlPlaneError, current_commit, validate_checks
 
 
 class AgentSession(Protocol):
@@ -196,6 +196,7 @@ class AntigravityTaskWorker:
             self.task_id,
             account_id=chosen,
             session_id=claim_id,
+            base_ref=current_commit(self.cwd),
         )
         owned = claim_id
         session: AgentSession | None = None
@@ -455,30 +456,52 @@ class AntigravityTaskWorker:
             delivered.append(body)
         return delivered
 
+    def final_output(self) -> str:
+        """The last message the worker posted in its current session."""
+        posted = getattr(self.client, "messages", None)
+        if isinstance(posted, list):
+            for item in reversed(posted):
+                if isinstance(item, str) and item.strip():
+                    return item
+        return ""
+
     async def finish(
         self,
         checks: list[dict[str, Any]],
         *,
-        output: str = "task completed",
+        output: str | None = None,
         branch: str = "",
         base_ref: str = "",
     ) -> dict[str, Any]:
         if self.session is None or not self.session_id:
             raise ControlPlaneError("state", "no Antigravity session is active")
+        # Reject a malformed request while the worker is still live and tracked.
+        validate_checks(checks)
+        worker_output = self.final_output() if output is None else output
+        if not worker_output and any(check["type"] in OUTPUT_CHECKS for check in checks):
+            raise ControlPlaneError(
+                "unsupported_check", "this worker produced no output to check"
+            )
         session = self.session
         session_id = self.session_id
+        worktree = str(Path(self.cwd).resolve())
         self.plane.complete_worker(
             self.task_id,
-            worktree_path=self.cwd,
+            worktree_path=worktree,
             branch=branch,
             base_ref=base_ref,
-            output=output,
+            output=worker_output,
         )
-        verified = self.plane.verify_task(self.task_id, checks, worktree=self.cwd)
-        await session.aclose()
-        self.plane.knowledge.close_session(session_id, status="completed")
-        self.session = None
-        self.client = None
+        try:
+            verified = self.plane.verify_task(self.task_id, checks, worktree=worktree)
+        finally:
+            # The attempt is complete and its slot is released, so the session
+            # is closed whether or not verification itself succeeded. If the
+            # close fails, the handle stays on this worker for another try.
+            await session.aclose()
+            self.session = None
+            self.client = None
+            self.plane.knowledge.close_session(session_id, status="completed")
         self._emit(
             "worker_verified",
             f"task {self.task_id} verification {verified['verification_status']}",
