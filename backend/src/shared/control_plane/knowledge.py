@@ -1341,6 +1341,44 @@ class Knowledge:
             "task_session_id": fresh["session_id"],
         }
 
+    def release_continuation(self, packet_id: int, *, session_id: str) -> dict[str, Any]:
+        """Return a handoff claimed by a continuation that never started.
+
+        Only the claim held by ``session_id`` is released: the packet goes back
+        to ``validated`` and the failed session gives up its handoff link, so
+        the next attempt can resume the same packet exactly once.
+        """
+        with self.plane._conn() as db:
+            row = _must(db, "handoff_packets", packet_id)
+            task = self.plane._task(db, int(row["task_id"]))
+            if task["worker_status"] in {"running", "needs_input"} and task["session_id"] == session_id:
+                raise ControlPlaneError("worker_running", "the continuation already started")
+            db.execute(
+                "UPDATE sessions SET status='failed', handoff_id=NULL WHERE session_id=? AND handoff_id=?",
+                (session_id, packet_id),
+            )
+            released = db.execute(
+                """
+                UPDATE handoff_packets
+                SET status='validated', to_session_id='', resumed_at=NULL
+                WHERE id=? AND to_session_id=? AND status IN ('resuming', 'resumed')
+                """,
+                (packet_id, session_id),
+            )
+            if released.rowcount == 1:
+                emit(
+                    db,
+                    self.plane,
+                    task_id=int(row["task_id"]),
+                    job_id=int(row["job_id"]),
+                    session_id=session_id,
+                    event_type="continuation_released",
+                    message=f"handoff {packet_id} returned after session {session_id} failed to start",
+                    detail={"packet_id": packet_id},
+                    level="warning",
+                )
+        return self.handoff(packet_id)
+
     def note_pressure(self, task_id: int, *, used_tokens: int, budget_tokens: int) -> dict[str, Any]:
         pressure = (used_tokens * CONTEXT_SAFETY_MARGIN) / budget_tokens if budget_tokens > 0 else 0
         if budget_tokens <= 0 or pressure < PRESSURE_RATIO:

@@ -376,10 +376,16 @@ class AntigravityTaskWorker:
             self.plane.start_task(
                 self.task_id, account_id=chosen, session_id=session_id
             )
-        except Exception:
-            if registered:
-                self.plane.knowledge.close_session(session_id, status="failed")
-            await session.aclose()
+        except BaseException:
+            try:
+                await session.aclose()
+            finally:
+                if registered:
+                    # Give the handoff back so the next attempt resumes it
+                    # instead of falling back to a fresh session.
+                    self.plane.knowledge.release_continuation(
+                        int(packet["id"]), session_id=session_id
+                    )
             raise
         self.session = session
         self.client = client

@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 import pytest
 
 from shared.control_plane.antigravity_worker import AntigravityTaskWorker
-from shared.control_plane.store import ControlPlane
+from shared.control_plane.store import ControlPlane, ControlPlaneError
 
 ACCOUNT = "vicoa-agy-1"
 
@@ -122,5 +122,39 @@ def test_failed_transport_retries_the_same_message_first(tmp_path: Path) -> None
         rows = cp.messages(task_id)
         assert [row["state"] for row in rows] == ["acknowledged", "acknowledged"]
         assert [row["attempt"] for row in rows] == [2, 1]
+
+    asyncio.run(run())
+
+
+def test_failed_continuation_keeps_its_handoff(tmp_path: Path) -> None:  # R216
+    async def run() -> None:
+        cp, repo = _plane(tmp_path, max_workers=1)
+        task_id = _task(cp, repo, "handoff")
+        blocker = _task(cp, repo, "blocker")
+        runner = _worker(cp, task_id, repo)
+        session_a = (await runner.start(account_id=ACCOUNT))["session_id"]
+        prepared = await runner.prepare_rollover(used_tokens=100, budget_tokens=120)
+        packet_id = int(prepared["packet_id"])
+        assert _active(cp) == 0
+
+        # Another worker takes the only slot while Session B is launching.
+        StubSession.on_start = lambda: cp.start_task(blocker, account_id=ACCOUNT, session_id="blocker")
+        with pytest.raises(ControlPlaneError) as full:
+            await runner.resume_pending(preferred_account=ACCOUNT)
+        assert full.value.code == "capacity"
+        StubSession.on_start = None
+        assert cp.knowledge.handoff(packet_id)["status"] == "validated"
+        assert cp.knowledge.pending_handoff(task_id)["id"] == packet_id
+
+        cp.complete_worker(blocker, output="blocker done")
+        assert _active(cp) == 0
+        resumed = await runner.resume_pending(preferred_account=ACCOUNT)
+        packet = cp.knowledge.handoff(packet_id)
+        assert packet["status"] == "resumed"
+        assert packet["to_session_id"] == resumed["session_id"]
+        lineage = cp.knowledge.sessions(task_id)
+        assert [row["handoff_id"] for row in lineage].count(packet_id) == 1
+        assert lineage[0]["session_id"] == session_a
+        assert _active(cp) == 1
 
     asyncio.run(run())
