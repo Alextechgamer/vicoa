@@ -43,6 +43,10 @@ def snapshot(plane: ControlPlane, *, services: list[dict[str, str]] | None = Non
             """
         ).fetchall()]
         rollovers = int(db.execute("SELECT COUNT(*) AS n FROM sessions WHERE status='rolled_over'").fetchone()["n"])
+        # Counted over the whole table; the detail list above is only a page.
+        active_sessions = int(
+            db.execute("SELECT COUNT(*) AS n FROM sessions WHERE status IN ('active', 'running')").fetchone()["n"]
+        )
         cursor = (
             f"plane={int(db.execute('SELECT COALESCE(MAX(id), 0) AS n FROM plane_events').fetchone()['n'])}"
             f"&legacy={int(db.execute('SELECT COALESCE(MAX(id), 0) AS n FROM events').fetchone()['n'])}"
@@ -56,7 +60,7 @@ def snapshot(plane: ControlPlane, *, services: list[dict[str, str]] | None = Non
             "accounts": status["counts"]["accounts"],
             "jobs": status["counts"]["jobs"],
             "tasks": status["counts"]["tasks"],
-            "active_sessions": sum(1 for row in sessions if row["status"] in {"active", "running"}),
+            "active_sessions": active_sessions,
             "rollovers": rollovers,
             "blockers": len(status["blockers"]),
             "shadow_jobs": len(status["shadow_jobs"]),
@@ -133,8 +137,11 @@ def events_since(plane: ControlPlane, cursor: int | str = 0, *, limit: int = EVE
             """,
             (legacy_after, bounded),
         ).fetchall()
-        next_plane = int(db.execute("SELECT COALESCE(MAX(id), 0) AS n FROM plane_events").fetchone()["n"])
-        next_legacy = int(db.execute("SELECT COALESCE(MAX(id), 0) AS n FROM events").fetchone()["n"])
+    # Advance each source only as far as the rows actually returned; a full
+    # page means more rows may be waiting, so the client should poll again.
+    next_plane = int(plane_rows[-1]["id"]) if plane_rows else plane_after
+    next_legacy = int(legacy_rows[-1]["id"]) if legacy_rows else legacy_after
+    backlog = len(plane_rows) >= bounded or len(legacy_rows) >= bounded
     events = [
         {
             "id": f"plane:{int(row['id'])}",
@@ -164,7 +171,11 @@ def events_since(plane: ControlPlane, cursor: int | str = 0, *, limit: int = EVE
         for row in legacy_rows
     )
     events.sort(key=lambda item: (item["created_at"], item["id"]))
-    return {"events": events, "cursor": f"plane={next_plane}&legacy={next_legacy}"}
+    return {
+        "events": events,
+        "cursor": f"plane={next_plane}&legacy={next_legacy}",
+        "backlog": backlog,
+    }
 
 
 def assert_action_allowed(plane: ControlPlane, task_id: int, action: str) -> None:

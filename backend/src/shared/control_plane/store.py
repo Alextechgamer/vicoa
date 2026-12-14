@@ -45,6 +45,22 @@ CRITICAL_PCT = 15
 MIN_ADVANTAGE_PCT = 10
 STALE_HOURS = 6
 LIVE_AGENT_CONTROL_DB = Path("/opt/agent-control/state/agent-control.db")
+LIVE_WORKER_STATES = frozenset({"running", "needs_input"})
+# A sent steer stays in flight, blocking later messages, until it is
+# acknowledged, failed back to the queue, or this lease runs out.
+DELIVERY_LEASE_SECONDS = 300
+VERIFIABLE_STATES = frozenset({"pending", "revision_required", "passed"})
+FILE_CHECKS = frozenset({"file_exists", "file_contains", "file_equals", "file_size", "file_sha256"})
+GIT_CHECKS = frozenset({"git_changed", "git_changed_path", "git_diff_nonempty"})
+OUTPUT_CHECKS = frozenset({"worker_output", "output_contains"})
+WORKTREE_CHECKS = FILE_CHECKS | GIT_CHECKS | {"command"}
+CHECK_TYPES = WORKTREE_CHECKS | OUTPUT_CHECKS
+# Portable clamp-at-zero decrement. Two-argument MAX is a scalar only in
+# SQLite; PostgreSQL rejects it and aborts the whole transaction.
+RELEASE_SLOT_SQL = (
+    "UPDATE accounts SET active_workers="
+    "CASE WHEN active_workers > 0 THEN active_workers - 1 ELSE 0 END WHERE id=?"
+)
 
 
 class ControlPlaneError(Exception):
@@ -540,48 +556,128 @@ class ControlPlane:
         session_id: str = "",
         queued_prompts: int = 0,
     ) -> dict[str, Any]:
-        now = _now()
         with self._conn() as db:
             if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise ControlPlaneError("not_found", f"job {job_id} not found")
-            cur = db.execute(
-                """
-                INSERT INTO tasks(
-                  job_id, plan_key, title, prompt, project, worker_status, verification_status,
-                  protected, protection_reason, owner_only, owner_blocker, import_hold,
-                  source_system, source_id, vicoa_task_id, account_id, session_id,
-                  queued_prompts, steer_consumed, created_at, updated_at, acceptance_criteria
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    job_id,
-                    plan_key,
-                    redact(title),
-                    redact(prompt),
-                    project,
-                    worker_status,
-                    verification_status,
-                    1 if protected else 0,
-                    protection_reason,
-                    1 if owner_only else 0,
-                    owner_blocker,
-                    1 if import_hold else 0,
-                    source_system,
-                    source_id,
-                    vicoa_task_id,
-                    account_id,
-                    session_id,
-                    queued_prompts,
-                    0 if queued_prompts else 1,
-                    now,
-                    now,
-                    redact(acceptance_criteria),
-                ),
+            task_id = self._insert_task(
+                db,
+                job_id,
+                title=title,
+                plan_key=plan_key,
+                prompt=prompt,
+                project=project,
+                acceptance_criteria=acceptance_criteria,
+                worker_status=worker_status,
+                verification_status=verification_status,
+                protected=protected,
+                protection_reason=protection_reason,
+                owner_only=owner_only,
+                owner_blocker=owner_blocker,
+                import_hold=import_hold,
+                source_system=source_system,
+                source_id=source_id,
+                vicoa_task_id=vicoa_task_id,
+                account_id=account_id,
+                session_id=session_id,
+                queued_prompts=queued_prompts,
             )
-            task_id = int(cur.lastrowid)
-            self._event(db, task_id, f"task created status={worker_status}")
             self._refresh_job_status(db, job_id)
         return self.task(task_id)
+
+    def _insert_task(
+        self,
+        db: sqlite3.Connection,
+        job_id: int,
+        *,
+        title: str,
+        plan_key: str,
+        prompt: str = "",
+        project: str = "",
+        acceptance_criteria: str = "",
+        worker_status: str = "queued",
+        verification_status: str = "not_started",
+        protected: bool = False,
+        protection_reason: str = "",
+        owner_only: bool = False,
+        owner_blocker: str = "",
+        import_hold: bool = False,
+        source_system: str = "",
+        source_id: str = "",
+        vicoa_task_id: str = "",
+        account_id: str | None = None,
+        session_id: str = "",
+        queued_prompts: int = 0,
+    ) -> int:
+        now = _now()
+        cur = db.execute(
+            """
+            INSERT INTO tasks(
+              job_id, plan_key, title, prompt, project, worker_status, verification_status,
+              protected, protection_reason, owner_only, owner_blocker, import_hold,
+              source_system, source_id, vicoa_task_id, account_id, session_id,
+              queued_prompts, steer_consumed, created_at, updated_at, acceptance_criteria
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                job_id,
+                plan_key,
+                redact(title),
+                redact(prompt),
+                project,
+                worker_status,
+                verification_status,
+                1 if protected else 0,
+                protection_reason,
+                1 if owner_only else 0,
+                owner_blocker,
+                1 if import_hold else 0,
+                source_system,
+                source_id,
+                vicoa_task_id,
+                account_id,
+                session_id,
+                queued_prompts,
+                0 if queued_prompts else 1,
+                now,
+                now,
+                redact(acceptance_criteria),
+            ),
+        )
+        task_id = int(cur.lastrowid)
+        self._event(db, task_id, f"task created status={worker_status}")
+        return task_id
+
+    def add_plan(self, job_id: int, specs: list[dict[str, Any]]) -> dict[str, int]:
+        """Insert a whole task graph in one transaction, or nothing at all."""
+        plan = validate_plan(specs)
+        with self._conn() as db:
+            if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise ControlPlaneError("not_found", f"job {job_id} not found")
+            taken = {
+                str(row["plan_key"])
+                for row in db.execute("SELECT plan_key FROM tasks WHERE job_id=?", (job_id,)).fetchall()
+            }
+            clash = sorted(taken & {item["key"] for item in plan})
+            if clash:
+                raise ControlPlaneError("plan_invalid", f"plan keys already exist in this job: {', '.join(clash)}")
+            created: dict[str, int] = {}
+            for item in plan:
+                created[item["key"]] = self._insert_task(
+                    db,
+                    job_id,
+                    title=item["title"],
+                    plan_key=item["key"],
+                    prompt=item["prompt"],
+                    acceptance_criteria=item["acceptance_criteria"],
+                )
+            for item in plan:
+                for dep in item["depends_on"]:
+                    db.execute(
+                        "INSERT INTO task_dependencies(task_id, depends_on_task_id) VALUES(?,?)",
+                        (created[item["key"]], created[dep]),
+                    )
+            self._refresh_job_status(db, job_id)
+        return created
 
     def task(self, task_id: int) -> dict[str, Any]:
         with self._conn() as db:
@@ -663,7 +759,15 @@ class ControlPlane:
             )
         return False
 
-    def start_task(self, task_id: int, *, account_id: str, session_id: str, override_reason: str = "") -> dict[str, Any]:
+    def start_task(
+        self,
+        task_id: int,
+        *,
+        account_id: str,
+        session_id: str,
+        override_reason: str = "",
+        base_ref: str = "",
+    ) -> dict[str, Any]:
         with self._conn() as db:
             task = self._task(db, task_id)
             self._guard(task, "resume", override_reason=override_reason)
@@ -688,8 +792,10 @@ class ControlPlane:
             from .knowledge import assert_fresh_session
 
             assert_fresh_session(db, task_id, session_id)
-            if task["worker_status"] == "running" and task["session_id"] == session_id:
-                return self.task(task_id)
+            if task["worker_status"] in LIVE_WORKER_STATES:
+                if task["session_id"] == session_id:
+                    return self.task(task_id)
+                raise ControlPlaneError("claimed", "the task is already claimed by another worker session")
             account = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
             if account is None or not account["enabled"] or account["drained"] or account["constrained"]:
                 raise ControlPlaneError("account", "account is not eligible to start work")
@@ -697,22 +803,79 @@ class ControlPlane:
                 raise ControlPlaneError("account", "account has a provider failure")
             if account["active_workers"] >= account["max_workers"]:
                 raise ControlPlaneError("capacity", "account is at worker capacity")
-            self._touch(
-                db,
-                task_id,
-                worker_status="running",
-                account_id=account_id,
-                session_id=session_id,
-                stale=0,
-                heartbeat_at=_now(),
+            # Claim the task and the slot with conditional writes so a racing
+            # start sees the committed claim instead of the stale read above.
+            claimed = db.execute(
+                """
+                UPDATE tasks
+                SET worker_status='running', account_id=?, session_id=?, stale=0,
+                    heartbeat_at=?, updated_at=?,
+                    base_ref=CASE WHEN base_ref = '' THEN ? ELSE base_ref END
+                WHERE id=? AND worker_status NOT IN ('running', 'needs_input')
+                """,
+                (account_id, session_id, _now(), _now(), base_ref, task_id),
             )
-            db.execute(
-                "UPDATE accounts SET active_workers=active_workers+1 WHERE id=?",
+            if claimed.rowcount != 1:
+                raise ControlPlaneError("claimed", "the task is already claimed by another worker session")
+            reserved = db.execute(
+                "UPDATE accounts SET active_workers=active_workers+1 WHERE id=? AND active_workers < max_workers",
                 (account_id,),
             )
+            if reserved.rowcount != 1:
+                raise ControlPlaneError("capacity", "account is at worker capacity")
             if override_reason.strip():
                 self._event(db, task_id, f"protected override used for resume: {override_reason}")
             self._event(db, task_id, f"started on {account_id} session {session_id}")
+        return self.task(task_id)
+
+    def bind_session(self, task_id: int, *, claim_session_id: str, session_id: str) -> dict[str, Any]:
+        """Replace a pre-launch claim id with the provider's real session id."""
+        with self._conn() as db:
+            self._task(db, task_id)
+            from .knowledge import assert_fresh_session
+
+            assert_fresh_session(db, task_id, session_id)
+            bound = db.execute(
+                """
+                UPDATE tasks SET session_id=?, heartbeat_at=?, updated_at=?
+                WHERE id=? AND session_id=? AND worker_status='running'
+                """,
+                (session_id, _now(), _now(), task_id, claim_session_id),
+            )
+            if bound.rowcount != 1:
+                raise ControlPlaneError("claimed", "the task claim changed before the session was bound")
+            self._event(db, task_id, f"claim {claim_session_id} bound to session {session_id}")
+        return self.task(task_id)
+
+    def release_start(
+        self,
+        task_id: int,
+        *,
+        session_id: str,
+        worker_status: str = "interrupted",
+        previous_session_id: str = "",
+        reason: str = "worker start failed",
+    ) -> dict[str, Any]:
+        """Undo a start whose worker never became usable.
+
+        Only the claim held by ``session_id`` is released, and the account slot
+        is returned exactly once even if this is called again.
+        """
+        if worker_status not in {"queued", "interrupted"}:
+            raise ControlPlaneError("invalid", "a released start returns to queued or interrupted")
+        with self._conn() as db:
+            task = self._task(db, task_id)
+            released = db.execute(
+                """
+                UPDATE tasks SET worker_status=?, session_id=?, updated_at=?
+                WHERE id=? AND session_id=? AND worker_status IN ('running', 'needs_input')
+                """,
+                (worker_status, previous_session_id, _now(), task_id, session_id),
+            )
+            if released.rowcount == 1:
+                if task["account_id"]:
+                    db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
+                self._event(db, task_id, redact(f"start released ({reason}); slot returned"), level="warning")
         return self.task(task_id)
 
     def continue_task(self, task_id: int, *, account_id: str, session_id: str) -> dict[str, Any]:
@@ -730,7 +893,7 @@ class ControlPlane:
             if account is None or not account["enabled"] or account["drained"] or account["constrained"]:
                 raise ControlPlaneError("account", "account is not eligible to continue work")
             if task["account_id"] and task["account_id"] != account_id:
-                db.execute("UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?", (task["account_id"],))
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
                 db.execute("UPDATE accounts SET active_workers=active_workers+1 WHERE id=?", (account_id,))
             self._touch(db, task_id, account_id=account_id, session_id=session_id, heartbeat_at=_now())
             self._event(db, task_id, f"continued on {account_id} session {session_id}")
@@ -773,10 +936,7 @@ class ControlPlane:
                 raise ControlPlaneError("state", "the source session is not active")
             self._touch(db, task_id, worker_status="interrupted", stale=0, heartbeat_at=_now())
             if task["account_id"]:
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             emit(
                 db,
                 self,
@@ -824,14 +984,11 @@ class ControlPlane:
                 verification_status="pending",
                 worktree_path=worktree_path,
                 branch=branch,
-                base_ref=base_ref,
+                base_ref=base_ref or task["base_ref"],
                 worker_output=redact(output),
             )
             if task["account_id"]:
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             self._event(db, task_id, "worker finished; verification still pending; dependencies stay locked")
         return self.task(task_id)
 
@@ -843,8 +1000,7 @@ class ControlPlane:
         worktree: str | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        if not checks:
-            raise ControlPlaneError("rejected", "at least one verification check is required")
+        validate_checks(checks)
         with self._conn() as db:
             task = self._task(db, task_id)
             if task["verification_status"] == "passed" and not force:
@@ -860,16 +1016,25 @@ class ControlPlane:
                     "verification_status": "passed",
                     "evidence": json.loads(prior["evidence_json"]) if prior else {},
                 }
-            root = Path(worktree or task["worktree_path"])
-            if not root.is_dir():
-                raise ControlPlaneError("worktree", "verification worktree does not exist")
+            if task["worker_status"] != "candidate_complete" or task["verification_status"] not in VERIFIABLE_STATES:
+                raise ControlPlaneError(
+                    "state", "verification needs a completed worker attempt for this task"
+                )
+            root: Path | None = None
+            if any(check["type"] in WORKTREE_CHECKS for check in checks):
+                raw = str(worktree or task["worktree_path"] or "")
+                root = Path(raw) if raw else None
+                if root is None or not root.is_absolute() or not root.is_dir():
+                    raise ControlPlaneError(
+                        "worktree", "file, git and command checks need the task's existing worktree"
+                    )
             try:
                 results = [_run_check(root, task, check) for check in checks]
             except ValueError as exc:
                 raise ControlPlaneError("rejected", str(exc)) from exc
             passed = all(item["passed"] for item in results)
             status = "passed" if passed else "revision_required"
-            evidence = {"checks": results, "worktree": str(root), "idempotent": False}
+            evidence = {"checks": results, "worktree": "" if root is None else str(root), "idempotent": False}
             db.execute(
                 "INSERT INTO verifications(task_id, status, evidence_json, created_at) VALUES(?,?,?,?)",
                 (task_id, status, _json(evidence), _now()),
@@ -1048,10 +1213,7 @@ class ControlPlane:
             task = self._task(db, task_id)
             self._touch(db, task_id, worker_status="interrupted", stale=1)
             if task["account_id"] and task["worker_status"] == "running":
-                db.execute(
-                    "UPDATE accounts SET active_workers=MAX(active_workers-1, 0) WHERE id=?",
-                    (task["account_id"],),
-                )
+                db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
             self._event(db, task_id, "worker crashed; evidence retained")
         self._auto_handoff([task_id], "crash")
         return self.task(task_id)
@@ -1112,6 +1274,11 @@ class ControlPlane:
                         detail={"packet_id": int(packet["id"]), "duplicate": False},
                     )
                 self._touch(db, task_id, worker_status="interrupted", stale=1)
+                db.execute(
+                    "UPDATE steer_messages SET state='queued', error='unconfirmed before restart', updated_at=? "
+                    "WHERE task_id=? AND state='sent'",
+                    (_now(), task_id),
+                )
                 self._event(db, task_id, "restart recovery; verification rows kept")
                 recovered.append(task_id)
             db.execute("UPDATE accounts SET active_workers=0")
@@ -1207,40 +1374,68 @@ class ControlPlane:
         return [dict(row) for row in rows]
 
     def deliver_next(self, task_id: int, *, worker_accepting: bool) -> dict[str, Any]:
+        """Lease the oldest undelivered steer to the worker.
+
+        The message id is the stable delivery id. A message stays ``sent``
+        until it is acknowledged or returned with :meth:`fail_delivery`;
+        while its lease is live no later message overtakes it, and once the
+        lease runs out the same message is offered again.
+        """
         with self._conn() as db:
             task = self._task(db, task_id)
             self._guard(task, "message")
             row = db.execute(
                 """
                 SELECT * FROM steer_messages
-                WHERE task_id=? AND state='queued'
+                WHERE task_id=? AND state IN ('queued', 'sent')
                 ORDER BY id LIMIT 1
                 """,
                 (task_id,),
             ).fetchone()
             if row is None:
                 return {"task_id": task_id, "delivered": False, "reason": "empty"}
+            if row["state"] == "sent" and not _lease_expired(row["updated_at"]):
+                result = dict(row)
+                result.update({"delivered": False, "reason": "in_flight"})
+                return result
             attempt = int(row["attempt"]) + 1
-            if not worker_accepting or task["worker_status"] not in {"running", "needs_input"}:
+            message_id = int(row["id"])
+            if not worker_accepting or task["worker_status"] not in LIVE_WORKER_STATES:
                 state = "failed" if attempt >= 3 else "queued"
                 db.execute(
                     "UPDATE steer_messages SET attempt=?, state=?, error=?, updated_at=? WHERE id=?",
-                    (attempt, state, "worker unavailable", _now(), row["id"]),
+                    (attempt, state, "worker unavailable", _now(), message_id),
                 )
                 self._event(db, task_id, "steer not delivered; worker unavailable")
-                message_id = int(row["id"])
                 delivered = False
             else:
+                if row["state"] == "sent":
+                    self._event(db, task_id, "unacknowledged steer offered again after its lease ran out")
                 db.execute(
-                    "UPDATE steer_messages SET state='sent', attempt=?, updated_at=? WHERE id=?",
-                    (attempt, _now(), row["id"]),
+                    "UPDATE steer_messages SET state='sent', attempt=?, error='', updated_at=? WHERE id=?",
+                    (attempt, _now(), message_id),
                 )
                 self._event(db, task_id, "steer sent; waiting for acknowledgement")
-                message_id = int(row["id"])
                 delivered = True
         row = self.message_row(message_id)
         row["delivered"] = delivered
         return row
+
+    def fail_delivery(self, message_id: int, *, error: str) -> dict[str, Any]:
+        """Return a sent steer the transport did not accept to the queue."""
+        with self._conn() as db:
+            row = db.execute("SELECT * FROM steer_messages WHERE id=?", (message_id,)).fetchone()
+            if row is None:
+                raise ControlPlaneError("not_found", f"message {message_id} not found")
+            if row["state"] != "sent":
+                return dict(row)
+            state = "failed" if int(row["attempt"]) >= 3 else "queued"
+            db.execute(
+                "UPDATE steer_messages SET state=?, error=?, updated_at=? WHERE id=? AND state='sent'",
+                (state, redact(error)[:200], _now(), message_id),
+            )
+            self._event(db, int(row["task_id"]), f"steer delivery failed; message {state}")
+        return self.message_row(message_id)
 
     def acknowledge_message(self, message_id: int) -> dict[str, Any]:
         with self._conn() as db:
@@ -1459,8 +1654,7 @@ class ControlPlane:
         return {"stopped": stopped, "attention": attention, "retried": retried, "loop": False}
 
     def retry_verification(self, task_id: int, checks: list[dict[str, Any]]) -> dict[str, Any]:
-        if not checks:
-            raise ControlPlaneError("rejected", "at least one verification check is required")
+        validate_checks(checks)
         task = self.task(task_id)
         invalid_prior_pass = False
         if task["verification_status"] == "passed":
@@ -1793,6 +1987,14 @@ def _choose_account(accounts, observations, pool: str | None) -> tuple[str | Non
     return chosen, considered, summary
 
 
+def _lease_expired(updated_at: str) -> bool:
+    try:
+        sent = datetime.strptime(updated_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return True
+    return datetime.now(timezone.utc) - sent >= timedelta(seconds=DELIVERY_LEASE_SECONDS)
+
+
 def _fresh(observed_at: str) -> bool:
     try:
         stamp = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -1823,8 +2025,132 @@ def _ambiguous(prompt_text: str) -> bool:
     return "which file" in lowered or lowered in {"allow", "yes", "ok", "approve"}
 
 
-def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str, Any]:
+def validate_plan(specs: Any) -> list[dict[str, Any]]:
+    """Check a submitted task graph before anything is written.
+
+    Keys must be unique and non-empty, every dependency must name a key in
+    the same plan, and the graph must be acyclic.
+    """
+    if not isinstance(specs, list):
+        raise ControlPlaneError("plan_invalid", "a plan must be a list of tasks")
+    plan: list[dict[str, Any]] = []
+    keys: set[str] = set()
+    for index, spec in enumerate(specs):
+        if not isinstance(spec, dict):
+            raise ControlPlaneError("plan_invalid", f"task {index} must be an object")
+        key = str(spec.get("key") or "").strip()
+        title = str(spec.get("title") or "").strip()
+        if not key or not title:
+            raise ControlPlaneError("plan_invalid", f"task {index} needs a key and a title")
+        if key in keys:
+            raise ControlPlaneError("plan_invalid", f"duplicate plan key {key}")
+        keys.add(key)
+        raw_deps = spec.get("depends_on") or []
+        if not isinstance(raw_deps, list):
+            raise ControlPlaneError("plan_invalid", f"task {key} depends_on must be a list")
+        deps = list(dict.fromkeys(str(dep) for dep in raw_deps))
+        plan.append(
+            {
+                "key": key,
+                "title": str(spec["title"]),
+                "prompt": str(spec.get("prompt") or ""),
+                "acceptance_criteria": str(spec.get("acceptance_criteria") or ""),
+                "depends_on": deps,
+            }
+        )
+    for item in plan:
+        missing = [dep for dep in item["depends_on"] if dep not in keys]
+        if missing:
+            raise ControlPlaneError("plan_invalid", f"task {item['key']} depends on unknown key {missing[0]}")
+        if item["key"] in item["depends_on"]:
+            raise ControlPlaneError("cycle", f"task {item['key']} depends on itself")
+    edges = {item["key"]: item["depends_on"] for item in plan}
+    state: dict[str, int] = {}
+    for root in edges:
+        if state.get(root):
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        state[root] = 1
+        while stack:
+            node, index = stack[-1]
+            if index < len(edges[node]):
+                stack[-1] = (node, index + 1)
+                nxt = edges[node][index]
+                if state.get(nxt) == 1:
+                    raise ControlPlaneError("cycle", f"plan dependencies form a cycle through {nxt}")
+                if not state.get(nxt):
+                    state[nxt] = 1
+                    stack.append((nxt, 0))
+            else:
+                state[node] = 2
+                stack.pop()
+    return plan
+
+
+def validate_checks(checks: Any) -> None:
+    """Reject a malformed verification request before any state changes."""
+    if not isinstance(checks, list) or not checks:
+        raise ControlPlaneError("rejected", "at least one verification check is required")
+    for index, check in enumerate(checks):
+        error = _check_error(check)
+        if error:
+            raise ControlPlaneError("rejected", f"check {index}: {error}")
+
+
+def _check_error(check: Any) -> str:
+    if not isinstance(check, dict):
+        return "a check must be an object"
     kind = check.get("type")
+    if kind not in CHECK_TYPES:
+        return f"unknown check type {kind!r}"
+    if kind in FILE_CHECKS or kind in {"git_changed", "git_changed_path"}:
+        path = check.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return f"{kind}.path must be a non-empty relative path"
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            return f"{kind}.path must stay inside the worktree"
+    if kind == "file_contains":
+        text = check.get("text")
+        if not isinstance(text, str) or not text:
+            return "file_contains.text must be a non-empty string"
+    if kind == "file_equals" and not isinstance(check.get("text"), str):
+        return "file_equals.text must be a string"
+    if kind == "file_size":
+        expected = check.get("bytes")
+        if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+            return "file_size.bytes must be a non-negative integer"
+    if kind == "file_sha256" and re.fullmatch(r"[0-9a-f]{64}", str(check.get("sha256") or "").lower()) is None:
+        return "file_sha256.sha256 must be 64 lowercase hex characters"
+    if kind in OUTPUT_CHECKS:
+        contains = check.get("contains")
+        if not isinstance(contains, str) or not contains:
+            return f"{kind}.contains must be a non-empty string"
+    if kind == "command":
+        argv = check.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(part, str) for part in argv):
+            return "command.argv must be a non-empty string list"
+    return ""
+
+
+def current_commit(root: str | Path) -> str:
+    """Return the commit checked out in ``root``, or "" when it is not a git tree."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _run_check(root: Path | None, task: sqlite3.Row, check: dict[str, Any]) -> dict[str, Any]:
+    kind = check.get("type")
+    if kind in WORKTREE_CHECKS and root is None:
+        raise ValueError(f"{kind} needs a worktree")
     try:
         if kind == "file_exists":
             path = _safe(root, str(check.get("path") or ""))
@@ -1832,7 +2158,9 @@ def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str
             return {"type": kind, "passed": passed, "summary": f"exists={passed}"}
         if kind == "file_contains":
             path = _safe(root, str(check.get("path") or ""))
-            expected = str(check.get("text") or "")
+            expected = check.get("text")
+            if not isinstance(expected, str) or not expected:
+                raise ValueError("file_contains.text must be a non-empty string")
             if not path.is_file():
                 return {"type": kind, "passed": False, "summary": "missing file"}
             passed = expected in path.read_text()
@@ -1878,9 +2206,14 @@ def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str
             return changed
         if kind == "command":
             return _command(root, check)
-        if kind in {"worker_output", "output_contains"}:
-            expected = str(check.get("contains") or "")
-            passed = expected in (task["worker_output"] or "")
+        if kind in OUTPUT_CHECKS:
+            expected = check.get("contains")
+            if not isinstance(expected, str) or not expected:
+                raise ValueError(f"{kind}.contains must be a non-empty string")
+            actual = task["worker_output"] or ""
+            if not actual:
+                return {"type": kind, "passed": False, "summary": "no worker output recorded"}
+            passed = expected in actual
             return {"type": kind, "passed": passed, "summary": f"output_contains={passed}"}
         return {"type": str(kind), "passed": False, "summary": "unknown check"}
     except OSError as exc:
@@ -1898,7 +2231,6 @@ def _safe(root: Path, relative: str) -> Path:
 
 def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]:
     _safe(root, relative)
-    base = task["base_ref"] or "HEAD"
     proc = subprocess.run(
         ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", relative],
         capture_output=True,
@@ -1908,7 +2240,14 @@ def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]
     )
     if proc.returncode != 0:
         return {"type": "git_changed", "passed": False, "summary": "git status failed"}
-    dirty = bool(proc.stdout.strip())
+    if proc.stdout.strip():
+        return {"type": "git_changed", "passed": True, "summary": "changed=True"}
+    # A clean tree can still hold committed work, so compare with the commit
+    # recorded when the worker launched. Without one, say so rather than
+    # reporting "unchanged".
+    base = task["base_ref"] or ""
+    if not base:
+        return {"type": "git_changed", "passed": False, "summary": "base commit unknown"}
     diff = subprocess.run(
         ["git", "-C", str(root), "diff", "--name-only", base, "--", relative],
         capture_output=True,
@@ -1916,7 +2255,9 @@ def _git_changed(root: Path, task: sqlite3.Row, relative: str) -> dict[str, Any]
         timeout=15,
         check=False,
     )
-    changed = dirty or bool((diff.stdout or "").strip())
+    if diff.returncode != 0:
+        return {"type": "git_changed", "passed": False, "summary": "git diff against base failed"}
+    changed = bool((diff.stdout or "").strip())
     return {"type": "git_changed", "passed": changed, "summary": f"changed={changed}"}
 
 

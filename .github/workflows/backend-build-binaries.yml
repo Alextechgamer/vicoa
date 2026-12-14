@@ -24,9 +24,12 @@ permissions:
   actions: read  # needed to download artifacts from other workflow runs
 
 jobs:
-  # Resolve the tag/version once; all jobs read outputs from this job.
-  # No checkout here, so this job runs at the workspace root (no
-  # working-directory default — that would point at a dir that doesn't exist).
+  # Resolve the tag/version, the exact source commit and the Release run that
+  # supplies the codex wheels once; all jobs read outputs from this job. Every
+  # build and publish job checks out `sha`, so the packaged application code,
+  # the codex binary from the Release run's wheels and the published version
+  # all come from the same commit (a manual dispatch from another branch can no
+  # longer mix new code with an older tag's binary and version).
   resolve-context:
     # Fork guard: this build+publish pipeline runs only in the canonical repo.
     # It fires via workflow_run after "Release" completes; a fork that enables
@@ -39,31 +42,65 @@ jobs:
       version: ${{ steps.ctx.outputs.version }}
       is_tag: ${{ steps.ctx.outputs.is_tag }}
       tag: ${{ steps.ctx.outputs.tag }}
+      sha: ${{ steps.ctx.outputs.sha }}
+      release_run_id: ${{ steps.ctx.outputs.release_run_id }}
     steps:
-      - name: Resolve version and tag
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version, tag, commit and Release run
         id: ctx
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.version_tag }}
+          INPUT_RUN_ID: ${{ inputs.release_run_id }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          # workflow_run: tag is in head_branch (e.g. "v1.3.12")
-          # workflow_dispatch with version_tag input: use that
+          set -euo pipefail
+          # workflow_run: tag is in head_branch (e.g. "v1.3.12"), commit is head_sha
+          # workflow_dispatch with version_tag input: use that tag's commit
           # workflow_dispatch without input: dev build
           TAG=""
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            TAG="${{ inputs.version_tag }}"
-          elif [ -n "${{ github.event.workflow_run.head_branch }}" ]; then
-            BRANCH="${{ github.event.workflow_run.head_branch }}"
-            if [[ "$BRANCH" == v* ]]; then
-              TAG="$BRANCH"
-            fi
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$RUN_HEAD_BRANCH" == v* ]]; then
+            TAG="$RUN_HEAD_BRANCH"
+          fi
+
+          RELEASE_RUN_ID="${INPUT_RUN_ID:-$RUN_ID}"
+          RELEASE_SHA="$RUN_HEAD_SHA"
+          if [ -n "$RELEASE_RUN_ID" ] && [ -z "$RELEASE_SHA" ]; then
+            RELEASE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN_ID}" --jq .head_sha)
           fi
 
           if [ -n "$TAG" ]; then
-            echo "is_tag=true" >> $GITHUB_OUTPUT
-            echo "tag=$TAG" >> $GITHUB_OUTPUT
-            echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+            SHA=$(git rev-parse --verify "refs/tags/${TAG}^{commit}") \
+              || { echo "Tag ${TAG} not found" >&2; exit 1; }
+          elif [ -n "$RELEASE_SHA" ]; then
+            SHA="$RELEASE_SHA"
           else
-            echo "is_tag=false" >> $GITHUB_OUTPUT
-            echo "tag=" >> $GITHUB_OUTPUT
-            echo "version=0.0.0-dev" >> $GITHUB_OUTPUT
+            SHA="$GITHUB_SHA"
+          fi
+
+          # The codex wheels must come from a Release run of the same commit.
+          if [ -n "$RELEASE_SHA" ] && [ "$RELEASE_SHA" != "$SHA" ]; then
+            echo "Release run ${RELEASE_RUN_ID} built ${RELEASE_SHA}, but this build is for ${TAG:-the dispatch ref} at ${SHA}" >&2
+            exit 1
+          fi
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "release_run_id=$RELEASE_RUN_ID" >> "$GITHUB_OUTPUT"
+          if [ -n "$TAG" ]; then
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
           fi
 
   build-macos-arm64:
@@ -76,6 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-context.outputs.sha }}
           fetch-depth: 0
 
       - name: Set up Python
@@ -89,19 +127,10 @@ jobs:
           pip install -e .
           pip install pyinstaller
 
-      - name: Resolve Release run ID
-        id: run_id
-        run: |
-          if [ -n "${{ inputs.release_run_id }}" ]; then
-            echo "id=${{ inputs.release_run_id }}" >> $GITHUB_OUTPUT
-          else
-            echo "id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
-          fi
-
       - name: Download wheel artifact from Release run
         uses: dawidd6/action-download-artifact@v6
         with:
-          run_id: ${{ steps.run_id.outputs.id }}
+          run_id: ${{ needs.resolve-context.outputs.release_run_id }}
           name: wheels-darwin-arm64
           path: backend/wheels/darwin-arm64
 
@@ -187,6 +216,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-context.outputs.sha }}
           fetch-depth: 0
 
       - name: Ensure Rosetta 2 is installed
@@ -226,19 +256,10 @@ jobs:
           arch -x86_64 "$PY" -m pip install -e .
           arch -x86_64 "$PY" -m pip install pyinstaller
 
-      - name: Resolve Release run ID
-        id: run_id
-        run: |
-          if [ -n "${{ inputs.release_run_id }}" ]; then
-            echo "id=${{ inputs.release_run_id }}" >> $GITHUB_OUTPUT
-          else
-            echo "id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
-          fi
-
       - name: Download wheel artifact from Release run
         uses: dawidd6/action-download-artifact@v6
         with:
-          run_id: ${{ steps.run_id.outputs.id }}
+          run_id: ${{ needs.resolve-context.outputs.release_run_id }}
           name: wheels-darwin-x64
           path: backend/wheels/darwin-x64
 
@@ -341,6 +362,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-context.outputs.sha }}
           fetch-depth: 0
 
       - name: Set up Python
@@ -354,19 +376,10 @@ jobs:
           pip install -e .
           pip install pyinstaller
 
-      - name: Resolve Release run ID
-        id: run_id
-        run: |
-          if [ -n "${{ inputs.release_run_id }}" ]; then
-            echo "id=${{ inputs.release_run_id }}" >> $GITHUB_OUTPUT
-          else
-            echo "id=${{ github.event.workflow_run.id }}" >> $GITHUB_OUTPUT
-          fi
-
       - name: Download wheel artifact from Release run
         uses: dawidd6/action-download-artifact@v6
         with:
-          run_id: ${{ steps.run_id.outputs.id }}
+          run_id: ${{ needs.resolve-context.outputs.release_run_id }}
           name: wheels-linux-x64
           path: backend/wheels/linux-x64
 
@@ -458,6 +471,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-context.outputs.sha }}
           fetch-depth: 0
 
       - name: Set up Python
@@ -527,6 +541,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-context.outputs.sha }}
           fetch-depth: 0
 
       - name: Download all artifacts
@@ -547,7 +562,11 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Publish platform packages to npm
+      # Platform variants go out under the `staging` dist-tag; `latest` only
+      # moves in the next step, after build_npm_package.py has confirmed all
+      # four variants are on npm, so a partial run never leaves `latest` on
+      # an OS/CPU-restricted variant without the main command.
+      - name: Publish platform packages to npm (dist-tag staging)
         if: needs.resolve-context.outputs.is_tag == 'true'
         env:
           VERSION: ${{ needs.resolve-context.outputs.version }}
@@ -561,7 +580,7 @@ jobs:
               --publish
           done
 
-      - name: Publish main @vicoa/cli to npm
+      - name: Publish main @vicoa/cli to npm (moves latest)
         if: needs.resolve-context.outputs.is_tag == 'true'
         env:
           VERSION: ${{ needs.resolve-context.outputs.version }}

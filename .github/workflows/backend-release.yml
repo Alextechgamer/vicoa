@@ -216,24 +216,23 @@ jobs:
           name: wheels-${{ matrix.arch_tag }}
           path: backend/wheelhouse
 
-      - name: Reuse previous Linux wheels from PyPI (codex unchanged, Linux fast path)
+      - name: Reuse previous Linux Codex binary from PyPI (codex unchanged, Linux fast path)
         id: pypi_reuse
         # Linux-only fast path: download the previous version's manylinux wheel
-        # straight from PyPI, rebrand it with the new version, and drop it into
-        # wheelhouse/ so cibuildwheel is skipped entirely. Only viable on Linux
-        # because PyPI wheels are Python wheels we can repack; the darwin/
-        # codex-only npm path below covers macOS and is also the fallback when
-        # this step fails (e.g. PyPI publish gap).
+        # from PyPI and pull ONLY the native codex binary (plus its bundled
+        # vicoa.libs/*.so) into src/vicoa/_bin/codex/linux-x64/. The Python
+        # wheel itself is still built by cibuildwheel below from this checkout,
+        # so Python modules and metadata always match the tag being released;
+        # cibw_before_build.sh sees the pre-populated binary and skips the Rust
+        # build. The darwin/codex-only npm path below covers macOS and is also
+        # the fallback when this step fails (e.g. PyPI publish gap).
         if: matrix.arch_tag == 'linux-x64' && steps.detect.outputs.changed == 'false' && steps.detect.outputs.last_tag != '' && steps.reuse_release_run.outcome != 'success'
         run: |
           PREV_VERSION="${{ steps.detect.outputs.last_tag }}"
           PREV_VERSION="${PREV_VERSION#v}"
-          NEW_VERSION="${{ github.ref_name }}"
-          NEW_VERSION="${NEW_VERSION#v}"
-          mkdir -p wheelhouse
-          PREV_VERSION="$PREV_VERSION" NEW_VERSION="$NEW_VERSION" python scripts/fetch_linux_wheels.py && \
+          PREV_VERSION="$PREV_VERSION" python scripts/fetch_linux_wheels.py && \
             echo "reused=true" >> $GITHUB_OUTPUT || \
-            { echo "reused=false" >> $GITHUB_OUTPUT; rm -f wheelhouse/*.whl; }
+            { echo "reused=false" >> $GITHUB_OUTPUT; rm -rf src/vicoa/_bin/codex/linux-x64; }
 
       - name: Pre-populate Codex binary from previous npm release (codex unchanged)
         # When codex hasn't changed, pull the codex binary out of the previous
@@ -295,12 +294,12 @@ jobs:
           PY
 
       - name: Build wheels with cibuildwheel (manylinux on Linux)
-        # Skip when wheelhouse/ is already populated:
-        # - reuse_release_run: manual-dispatch escape hatch (prior Release run)
-        # - pypi_reuse: Linux fast path (rebranded PyPI wheel, codex unchanged)
-        # The npm pre-population step above runs inside cibuildwheel via
-        # cibw_before_build.sh's early-exit, so it doesn't skip cibw here.
-        if: steps.reuse_release_run.outcome != 'success' && steps.pypi_reuse.outputs.reused != 'true'
+        # Skip only when wheelhouse/ is already populated by the
+        # reuse_release_run manual-dispatch escape hatch (prior Release run).
+        # The PyPI and npm fast paths above only pre-populate the codex binary;
+        # cibw_before_build.sh's early-exit reuses it, and the Python wheel is
+        # always built from this checkout.
+        if: steps.reuse_release_run.outcome != 'success'
         env:
           # Build ONE Python version per arch. The wheel bundles only the
           # standalone codex binary (no CPython C-extension), and setup.py

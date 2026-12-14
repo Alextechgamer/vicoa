@@ -12,7 +12,7 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -79,7 +79,7 @@ def _public(value: Any) -> Any:
     return json.loads(encoded)
 
 
-def _fail(exc: ControlPlaneError) -> None:
+def _fail(exc: ControlPlaneError) -> NoReturn:
     raise ToolError(f"{exc.code}: {exc}") from None
 
 
@@ -236,20 +236,10 @@ class VicoaMcp:
 
     def submit_plan(self, job_id: int, tasks: list[dict[str, Any]]) -> dict[str, Any]:
         _job_or_refuse(self.plane, job_id)
-        created: dict[str, int] = {}
         try:
-            for spec in tasks:
-                task = self.plane.add_task(
-                    int(job_id),
-                    title=str(spec["title"]),
-                    plan_key=str(spec["key"]),
-                    prompt=str(spec.get("prompt") or ""),
-                    acceptance_criteria=str(spec.get("acceptance_criteria") or ""),
-                )
-                created[str(spec["key"])] = int(task["id"])
-            for spec in tasks:
-                for dep in spec.get("depends_on") or []:
-                    self.plane.add_dependency(created[str(spec["key"])], created[str(dep)])
+            # Validated as a whole and written in one transaction: a rejected
+            # graph leaves no partial plan behind.
+            created = self.plane.add_plan(int(job_id), tasks)
         except ControlPlaneError as exc:
             _fail(exc)
         return _public({"job_id": int(job_id), "task_ids": created})
@@ -274,34 +264,47 @@ class VicoaMcp:
         except ControlPlaneError as exc:
             _fail(exc)
 
+    async def _discard_worker(self, key: int, worker: AntigravityTaskWorker) -> None:
+        """Forget a worker only once its process is gone."""
+        try:
+            await worker.aclose()
+        finally:
+            if worker.session is None and self.workers.get(key) is worker:
+                self.workers.pop(key, None)
+
     async def start_worker(self, task_id: int) -> dict[str, Any]:
         task = _task_or_refuse(self.plane, task_id)
-        if int(task_id) in self.workers:
+        key = int(task_id)
+        if key in self.workers:
             raise ToolError("state: worker already active")
         try:
             job = self.plane.job(int(task["job_id"]))
-            cwd = Path(str(job["project"])).resolve()
-            if not cwd.is_dir():
-                raise ToolError("worktree: job project directory does not exist")
-            worker = AntigravityTaskWorker(self.plane, int(task_id), cwd=cwd)
+        except ControlPlaneError as exc:
+            _fail(exc)
+        cwd = Path(str(job["project"])).resolve()
+        if not cwd.is_dir():
+            raise ToolError("worktree: job project directory does not exist")
+        worker = AntigravityTaskWorker(self.plane, key, cwd=cwd)
+        # Reserve the registry entry before the first await so a concurrent
+        # call in this process is refused instead of starting a second worker.
+        self.workers[key] = worker
+        try:
             state = await worker.start()
-            self.workers[int(task_id)] = worker
             if str(task.get("prompt") or "").strip():
                 await worker.deliver(str(task["prompt"]))
             delivered = await worker.deliver_queued()
             return _public({"state": worker.state(), "initial_state": state, "delivered": delivered})
         except ControlPlaneError as exc:
-            self.workers.pop(int(task_id), None)
+            await self._discard_worker(key, worker)
             _fail(exc)
-        except Exception:
-            worker = self.workers.pop(int(task_id), None)
-            if worker is not None:
-                await worker.aclose()
+        except BaseException:
+            await self._discard_worker(key, worker)
             raise
 
     async def finish_worker(self, task_id: int, checks: list[dict[str, Any]]) -> dict[str, Any]:
         task = _task_or_refuse(self.plane, task_id)
-        worker = self.workers.get(int(task_id))
+        key = int(task_id)
+        worker = self.workers.get(key)
         if worker is None:
             if task["worker_status"] != "candidate_complete":
                 raise ToolError("state: no active or completed MCP-owned worker")
@@ -309,19 +312,24 @@ class VicoaMcp:
             if job.get("manager_id") != controller_id():
                 raise ToolError("refused: completed task is not owned by this controller")
             try:
-                verified = self.plane.retry_verification(int(task_id), checks)
+                verified = self.plane.retry_verification(key, checks)
                 return _public(
-                    {"task": self.plane.task(int(task_id)), "verification": verified}
+                    {"task": self.plane.task(key), "verification": verified}
                 )
             except ControlPlaneError as exc:
                 _fail(exc)
         try:
-            result = await worker.finish(checks, output="completed through ChatGPT Vicoa MCP")
+            # The worker's own final message is the output that output checks
+            # are verified against.
+            result = await worker.finish(checks)
             return _public(result)
         except ControlPlaneError as exc:
             _fail(exc)
         finally:
-            self.workers.pop(int(task_id), None)
+            # Keep the handle while the session is still open, e.g. after a
+            # rejected request, so the worker stays tracked and retryable.
+            if worker.session is None and self.workers.get(key) is worker:
+                self.workers.pop(key, None)
 
     def patch_task_prefs(self, task_id: int, fields: dict[str, str]) -> dict[str, Any]:
         _task_or_refuse(self.plane, task_id)
