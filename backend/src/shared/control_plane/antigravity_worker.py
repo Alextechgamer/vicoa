@@ -412,7 +412,13 @@ class AntigravityTaskWorker:
             if not row.get("delivered"):
                 break
             body = str(row["body"])
-            await self.session.deliver_user_message(body)
+            try:
+                await self.session.deliver_user_message(body)
+            except Exception as exc:
+                # The transport refused it: put it back at the head of the
+                # queue so it is retried before anything that follows it.
+                self.plane.fail_delivery(int(row["id"]), error=type(exc).__name__)
+                raise
             self._context_used(body)
             self.plane.acknowledge_message(int(row["id"]))
             delivered.append(body)

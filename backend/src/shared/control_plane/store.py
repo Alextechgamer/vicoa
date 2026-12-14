@@ -45,6 +45,10 @@ CRITICAL_PCT = 15
 MIN_ADVANTAGE_PCT = 10
 STALE_HOURS = 6
 LIVE_AGENT_CONTROL_DB = Path("/opt/agent-control/state/agent-control.db")
+LIVE_WORKER_STATES = frozenset({"running", "needs_input"})
+# A sent steer stays in flight, blocking later messages, until it is
+# acknowledged, failed back to the queue, or this lease runs out.
+DELIVERY_LEASE_SECONDS = 300
 # Portable clamp-at-zero decrement. Two-argument MAX is a scalar only in
 # SQLite; PostgreSQL rejects it and aborts the whole transaction.
 RELEASE_SLOT_SQL = (
@@ -1189,6 +1193,11 @@ class ControlPlane:
                         detail={"packet_id": int(packet["id"]), "duplicate": False},
                     )
                 self._touch(db, task_id, worker_status="interrupted", stale=1)
+                db.execute(
+                    "UPDATE steer_messages SET state='queued', error='unconfirmed before restart', updated_at=? "
+                    "WHERE task_id=? AND state='sent'",
+                    (_now(), task_id),
+                )
                 self._event(db, task_id, "restart recovery; verification rows kept")
                 recovered.append(task_id)
             db.execute("UPDATE accounts SET active_workers=0")
@@ -1284,40 +1293,68 @@ class ControlPlane:
         return [dict(row) for row in rows]
 
     def deliver_next(self, task_id: int, *, worker_accepting: bool) -> dict[str, Any]:
+        """Lease the oldest undelivered steer to the worker.
+
+        The message id is the stable delivery id. A message stays ``sent``
+        until it is acknowledged or returned with :meth:`fail_delivery`;
+        while its lease is live no later message overtakes it, and once the
+        lease runs out the same message is offered again.
+        """
         with self._conn() as db:
             task = self._task(db, task_id)
             self._guard(task, "message")
             row = db.execute(
                 """
                 SELECT * FROM steer_messages
-                WHERE task_id=? AND state='queued'
+                WHERE task_id=? AND state IN ('queued', 'sent')
                 ORDER BY id LIMIT 1
                 """,
                 (task_id,),
             ).fetchone()
             if row is None:
                 return {"task_id": task_id, "delivered": False, "reason": "empty"}
+            if row["state"] == "sent" and not _lease_expired(row["updated_at"]):
+                result = dict(row)
+                result.update({"delivered": False, "reason": "in_flight"})
+                return result
             attempt = int(row["attempt"]) + 1
-            if not worker_accepting or task["worker_status"] not in {"running", "needs_input"}:
+            message_id = int(row["id"])
+            if not worker_accepting or task["worker_status"] not in LIVE_WORKER_STATES:
                 state = "failed" if attempt >= 3 else "queued"
                 db.execute(
                     "UPDATE steer_messages SET attempt=?, state=?, error=?, updated_at=? WHERE id=?",
-                    (attempt, state, "worker unavailable", _now(), row["id"]),
+                    (attempt, state, "worker unavailable", _now(), message_id),
                 )
                 self._event(db, task_id, "steer not delivered; worker unavailable")
-                message_id = int(row["id"])
                 delivered = False
             else:
+                if row["state"] == "sent":
+                    self._event(db, task_id, "unacknowledged steer offered again after its lease ran out")
                 db.execute(
-                    "UPDATE steer_messages SET state='sent', attempt=?, updated_at=? WHERE id=?",
-                    (attempt, _now(), row["id"]),
+                    "UPDATE steer_messages SET state='sent', attempt=?, error='', updated_at=? WHERE id=?",
+                    (attempt, _now(), message_id),
                 )
                 self._event(db, task_id, "steer sent; waiting for acknowledgement")
-                message_id = int(row["id"])
                 delivered = True
         row = self.message_row(message_id)
         row["delivered"] = delivered
         return row
+
+    def fail_delivery(self, message_id: int, *, error: str) -> dict[str, Any]:
+        """Return a sent steer the transport did not accept to the queue."""
+        with self._conn() as db:
+            row = db.execute("SELECT * FROM steer_messages WHERE id=?", (message_id,)).fetchone()
+            if row is None:
+                raise ControlPlaneError("not_found", f"message {message_id} not found")
+            if row["state"] != "sent":
+                return dict(row)
+            state = "failed" if int(row["attempt"]) >= 3 else "queued"
+            db.execute(
+                "UPDATE steer_messages SET state=?, error=?, updated_at=? WHERE id=? AND state='sent'",
+                (state, redact(error)[:200], _now(), message_id),
+            )
+            self._event(db, int(row["task_id"]), f"steer delivery failed; message {state}")
+        return self.message_row(message_id)
 
     def acknowledge_message(self, message_id: int) -> dict[str, Any]:
         with self._conn() as db:
@@ -1868,6 +1905,14 @@ def _choose_account(accounts, observations, pool: str | None) -> tuple[str | Non
         if constrained:
             summary = f"selected {chosen} / {pool} because {constrained[0]} {pool} is conserve-constrained"
     return chosen, considered, summary
+
+
+def _lease_expired(updated_at: str) -> bool:
+    try:
+        sent = datetime.strptime(updated_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return True
+    return datetime.now(timezone.utc) - sent >= timedelta(seconds=DELIVERY_LEASE_SECONDS)
 
 
 def _fresh(observed_at: str) -> bool:
