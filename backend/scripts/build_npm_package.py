@@ -25,6 +25,11 @@ Usage:
     --main-only \
     --version 1.3.10 \
     --publish
+
+Platform variants are published under the `staging` dist-tag. The main shim
+is published as `latest` only after every platform variant for that version is
+confirmed on npm, so an interrupted release leaves `latest` on the previous
+working shim.
 """
 
 import argparse
@@ -129,11 +134,45 @@ def build_main_package(version: str, output: Path) -> Path:
     return pkg_dir
 
 
-def publish(pkg_dir: Path) -> None:
+# Platform variants share the @vicoa/cli name with the main shim, and
+# `npm publish` moves `latest` unless told otherwise. Publishing them under
+# their own dist-tag keeps `latest` on the previous working shim until every
+# variant is up and the new shim itself is published (see publish_main).
+STAGING_TAG = "staging"
+LATEST_TAG = "latest"
+
+
+def publish(pkg_dir: Path, tag: str, run=subprocess.run) -> None:
     pkg = json.loads((pkg_dir / "package.json").read_text())
-    print(f"Publishing {pkg['name']}@{pkg['version']}...")
-    cmd = ["npm", "publish", str(pkg_dir), "--access", "public", "--tag", "latest"]
-    subprocess.run(cmd, check=True)
+    print(f"Publishing {pkg['name']}@{pkg['version']} (dist-tag {tag})...")
+    cmd = ["npm", "publish", str(pkg_dir), "--access", "public", "--tag", tag]
+    run(cmd, check=True)
+
+
+def missing_platforms(version: str, run=subprocess.run) -> list[str]:
+    """Return the platforms whose @vicoa/cli@{version}-{platform} isn't on npm."""
+    missing = []
+    for platform in PLATFORMS:
+        spec = f"@vicoa/cli@{version}-{platform}"
+        result = run(
+            ["npm", "view", spec, "version"], capture_output=True, text=True
+        )
+        if result.returncode != 0 or result.stdout.strip() != f"{version}-{platform}":
+            missing.append(platform)
+    return missing
+
+
+def publish_main(pkg_dir: Path, version: str, run=subprocess.run) -> None:
+    """Publish the main shim as `latest`, only once every platform variant exists."""
+    missing = missing_platforms(version, run=run)
+    if missing:
+        print(
+            f"Not publishing @vicoa/cli@{version}: platform packages missing "
+            f"from npm: {', '.join(missing)}. `latest` is unchanged.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    publish(pkg_dir, LATEST_TAG, run=run)
 
 
 def main() -> None:
@@ -165,7 +204,7 @@ def main() -> None:
     if args.main_only:
         pkg_dir = build_main_package(args.version, args.output)
         if args.publish:
-            publish(pkg_dir)
+            publish_main(pkg_dir, args.version)
         return
 
     dist_dir: Path | None = args.dist_dir
@@ -180,7 +219,7 @@ def main() -> None:
 
     pkg_dir = build_platform_package(args.platform, dist_dir, args.version, args.output)
     if args.publish:
-        publish(pkg_dir)
+        publish(pkg_dir, STAGING_TAG)
 
 
 if __name__ == "__main__":
