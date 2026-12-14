@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .store import ControlPlane, ControlPlaneError
+from .store import ControlPlane, ControlPlaneError, validate_plan
 
 TOOL_NAMES = (
     "status",
@@ -87,22 +87,12 @@ def dispatch(plane: ControlPlane, tool: str, arguments: dict[str, Any] | None = 
             vicoa_project_id=str(args.get("vicoa_project_id") or ""),
         )
     if tool == "submit_dag":
+        specs = list(args.get("tasks") or [])
+        # Reject a bad graph before the job exists, then write it in one go.
+        validate_plan(specs)
         job = plane.create_job(project=str(args["project"]), goal=str(args["goal"]))
-        created = []
-        keys: dict[str, int] = {}
-        for spec in args.get("tasks") or []:
-            task = plane.add_task(
-                int(job["id"]),
-                title=str(spec["title"]),
-                plan_key=str(spec["key"]),
-                prompt=str(spec.get("prompt") or ""),
-            )
-            keys[str(spec["key"])] = int(task["id"])
-            created.append(task["id"])
-        for spec in args.get("tasks") or []:
-            for dep in spec.get("depends_on") or []:
-                plane.add_dependency(keys[str(spec["key"])], keys[str(dep)])
-        return {"job_id": job["id"], "task_ids": created}
+        keys = plane.add_plan(int(job["id"]), specs)
+        return {"job_id": job["id"], "task_ids": list(keys.values())}
     if tool == "message_worker":
         return plane.enqueue_message(
             int(args["task_id"]),

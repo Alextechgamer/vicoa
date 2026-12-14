@@ -236,20 +236,10 @@ class VicoaMcp:
 
     def submit_plan(self, job_id: int, tasks: list[dict[str, Any]]) -> dict[str, Any]:
         _job_or_refuse(self.plane, job_id)
-        created: dict[str, int] = {}
         try:
-            for spec in tasks:
-                task = self.plane.add_task(
-                    int(job_id),
-                    title=str(spec["title"]),
-                    plan_key=str(spec["key"]),
-                    prompt=str(spec.get("prompt") or ""),
-                    acceptance_criteria=str(spec.get("acceptance_criteria") or ""),
-                )
-                created[str(spec["key"])] = int(task["id"])
-            for spec in tasks:
-                for dep in spec.get("depends_on") or []:
-                    self.plane.add_dependency(created[str(spec["key"])], created[str(dep)])
+            # Validated as a whole and written in one transaction: a rejected
+            # graph leaves no partial plan behind.
+            created = self.plane.add_plan(int(job_id), tasks)
         except ControlPlaneError as exc:
             _fail(exc)
         return _public({"job_id": int(job_id), "task_ids": created})

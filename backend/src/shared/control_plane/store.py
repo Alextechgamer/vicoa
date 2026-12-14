@@ -546,48 +546,128 @@ class ControlPlane:
         session_id: str = "",
         queued_prompts: int = 0,
     ) -> dict[str, Any]:
-        now = _now()
         with self._conn() as db:
             if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise ControlPlaneError("not_found", f"job {job_id} not found")
-            cur = db.execute(
-                """
-                INSERT INTO tasks(
-                  job_id, plan_key, title, prompt, project, worker_status, verification_status,
-                  protected, protection_reason, owner_only, owner_blocker, import_hold,
-                  source_system, source_id, vicoa_task_id, account_id, session_id,
-                  queued_prompts, steer_consumed, created_at, updated_at, acceptance_criteria
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    job_id,
-                    plan_key,
-                    redact(title),
-                    redact(prompt),
-                    project,
-                    worker_status,
-                    verification_status,
-                    1 if protected else 0,
-                    protection_reason,
-                    1 if owner_only else 0,
-                    owner_blocker,
-                    1 if import_hold else 0,
-                    source_system,
-                    source_id,
-                    vicoa_task_id,
-                    account_id,
-                    session_id,
-                    queued_prompts,
-                    0 if queued_prompts else 1,
-                    now,
-                    now,
-                    redact(acceptance_criteria),
-                ),
+            task_id = self._insert_task(
+                db,
+                job_id,
+                title=title,
+                plan_key=plan_key,
+                prompt=prompt,
+                project=project,
+                acceptance_criteria=acceptance_criteria,
+                worker_status=worker_status,
+                verification_status=verification_status,
+                protected=protected,
+                protection_reason=protection_reason,
+                owner_only=owner_only,
+                owner_blocker=owner_blocker,
+                import_hold=import_hold,
+                source_system=source_system,
+                source_id=source_id,
+                vicoa_task_id=vicoa_task_id,
+                account_id=account_id,
+                session_id=session_id,
+                queued_prompts=queued_prompts,
             )
-            task_id = int(cur.lastrowid)
-            self._event(db, task_id, f"task created status={worker_status}")
             self._refresh_job_status(db, job_id)
         return self.task(task_id)
+
+    def _insert_task(
+        self,
+        db: sqlite3.Connection,
+        job_id: int,
+        *,
+        title: str,
+        plan_key: str,
+        prompt: str = "",
+        project: str = "",
+        acceptance_criteria: str = "",
+        worker_status: str = "queued",
+        verification_status: str = "not_started",
+        protected: bool = False,
+        protection_reason: str = "",
+        owner_only: bool = False,
+        owner_blocker: str = "",
+        import_hold: bool = False,
+        source_system: str = "",
+        source_id: str = "",
+        vicoa_task_id: str = "",
+        account_id: str | None = None,
+        session_id: str = "",
+        queued_prompts: int = 0,
+    ) -> int:
+        now = _now()
+        cur = db.execute(
+            """
+            INSERT INTO tasks(
+              job_id, plan_key, title, prompt, project, worker_status, verification_status,
+              protected, protection_reason, owner_only, owner_blocker, import_hold,
+              source_system, source_id, vicoa_task_id, account_id, session_id,
+              queued_prompts, steer_consumed, created_at, updated_at, acceptance_criteria
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                job_id,
+                plan_key,
+                redact(title),
+                redact(prompt),
+                project,
+                worker_status,
+                verification_status,
+                1 if protected else 0,
+                protection_reason,
+                1 if owner_only else 0,
+                owner_blocker,
+                1 if import_hold else 0,
+                source_system,
+                source_id,
+                vicoa_task_id,
+                account_id,
+                session_id,
+                queued_prompts,
+                0 if queued_prompts else 1,
+                now,
+                now,
+                redact(acceptance_criteria),
+            ),
+        )
+        task_id = int(cur.lastrowid)
+        self._event(db, task_id, f"task created status={worker_status}")
+        return task_id
+
+    def add_plan(self, job_id: int, specs: list[dict[str, Any]]) -> dict[str, int]:
+        """Insert a whole task graph in one transaction, or nothing at all."""
+        plan = validate_plan(specs)
+        with self._conn() as db:
+            if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise ControlPlaneError("not_found", f"job {job_id} not found")
+            taken = {
+                str(row["plan_key"])
+                for row in db.execute("SELECT plan_key FROM tasks WHERE job_id=?", (job_id,)).fetchall()
+            }
+            clash = sorted(taken & {item["key"] for item in plan})
+            if clash:
+                raise ControlPlaneError("plan_invalid", f"plan keys already exist in this job: {', '.join(clash)}")
+            created: dict[str, int] = {}
+            for item in plan:
+                created[item["key"]] = self._insert_task(
+                    db,
+                    job_id,
+                    title=item["title"],
+                    plan_key=item["key"],
+                    prompt=item["prompt"],
+                    acceptance_criteria=item["acceptance_criteria"],
+                )
+            for item in plan:
+                for dep in item["depends_on"]:
+                    db.execute(
+                        "INSERT INTO task_dependencies(task_id, depends_on_task_id) VALUES(?,?)",
+                        (created[item["key"]], created[dep]),
+                    )
+            self._refresh_job_status(db, job_id)
+        return created
 
     def task(self, task_id: int) -> dict[str, Any]:
         with self._conn() as db:
@@ -1818,6 +1898,68 @@ def _ambiguous(prompt_text: str) -> bool:
         return True
     lowered = text.lower()
     return "which file" in lowered or lowered in {"allow", "yes", "ok", "approve"}
+
+
+def validate_plan(specs: Any) -> list[dict[str, Any]]:
+    """Check a submitted task graph before anything is written.
+
+    Keys must be unique and non-empty, every dependency must name a key in
+    the same plan, and the graph must be acyclic.
+    """
+    if not isinstance(specs, list):
+        raise ControlPlaneError("plan_invalid", "a plan must be a list of tasks")
+    plan: list[dict[str, Any]] = []
+    keys: set[str] = set()
+    for index, spec in enumerate(specs):
+        if not isinstance(spec, dict):
+            raise ControlPlaneError("plan_invalid", f"task {index} must be an object")
+        key = str(spec.get("key") or "").strip()
+        title = str(spec.get("title") or "").strip()
+        if not key or not title:
+            raise ControlPlaneError("plan_invalid", f"task {index} needs a key and a title")
+        if key in keys:
+            raise ControlPlaneError("plan_invalid", f"duplicate plan key {key}")
+        keys.add(key)
+        raw_deps = spec.get("depends_on") or []
+        if not isinstance(raw_deps, list):
+            raise ControlPlaneError("plan_invalid", f"task {key} depends_on must be a list")
+        deps = list(dict.fromkeys(str(dep) for dep in raw_deps))
+        plan.append(
+            {
+                "key": key,
+                "title": str(spec["title"]),
+                "prompt": str(spec.get("prompt") or ""),
+                "acceptance_criteria": str(spec.get("acceptance_criteria") or ""),
+                "depends_on": deps,
+            }
+        )
+    for item in plan:
+        missing = [dep for dep in item["depends_on"] if dep not in keys]
+        if missing:
+            raise ControlPlaneError("plan_invalid", f"task {item['key']} depends on unknown key {missing[0]}")
+        if item["key"] in item["depends_on"]:
+            raise ControlPlaneError("cycle", f"task {item['key']} depends on itself")
+    edges = {item["key"]: item["depends_on"] for item in plan}
+    state: dict[str, int] = {}
+    for root in edges:
+        if state.get(root):
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        state[root] = 1
+        while stack:
+            node, index = stack[-1]
+            if index < len(edges[node]):
+                stack[-1] = (node, index + 1)
+                nxt = edges[node][index]
+                if state.get(nxt) == 1:
+                    raise ControlPlaneError("cycle", f"plan dependencies form a cycle through {nxt}")
+                if not state.get(nxt):
+                    state[nxt] = 1
+                    stack.append((nxt, 0))
+            else:
+                state[node] = 2
+                stack.pop()
+    return plan
 
 
 def _run_check(root: Path, task: sqlite3.Row, check: dict[str, Any]) -> dict[str, Any]:
