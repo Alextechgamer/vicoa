@@ -778,8 +778,10 @@ class ControlPlane:
             from .knowledge import assert_fresh_session
 
             assert_fresh_session(db, task_id, session_id)
-            if task["worker_status"] == "running" and task["session_id"] == session_id:
-                return self.task(task_id)
+            if task["worker_status"] in LIVE_WORKER_STATES:
+                if task["session_id"] == session_id:
+                    return self.task(task_id)
+                raise ControlPlaneError("claimed", "the task is already claimed by another worker session")
             account = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
             if account is None or not account["enabled"] or account["drained"] or account["constrained"]:
                 raise ControlPlaneError("account", "account is not eligible to start work")
@@ -787,22 +789,78 @@ class ControlPlane:
                 raise ControlPlaneError("account", "account has a provider failure")
             if account["active_workers"] >= account["max_workers"]:
                 raise ControlPlaneError("capacity", "account is at worker capacity")
-            self._touch(
-                db,
-                task_id,
-                worker_status="running",
-                account_id=account_id,
-                session_id=session_id,
-                stale=0,
-                heartbeat_at=_now(),
+            # Claim the task and the slot with conditional writes so a racing
+            # start sees the committed claim instead of the stale read above.
+            claimed = db.execute(
+                """
+                UPDATE tasks
+                SET worker_status='running', account_id=?, session_id=?, stale=0,
+                    heartbeat_at=?, updated_at=?
+                WHERE id=? AND worker_status NOT IN ('running', 'needs_input')
+                """,
+                (account_id, session_id, _now(), _now(), task_id),
             )
-            db.execute(
-                "UPDATE accounts SET active_workers=active_workers+1 WHERE id=?",
+            if claimed.rowcount != 1:
+                raise ControlPlaneError("claimed", "the task is already claimed by another worker session")
+            reserved = db.execute(
+                "UPDATE accounts SET active_workers=active_workers+1 WHERE id=? AND active_workers < max_workers",
                 (account_id,),
             )
+            if reserved.rowcount != 1:
+                raise ControlPlaneError("capacity", "account is at worker capacity")
             if override_reason.strip():
                 self._event(db, task_id, f"protected override used for resume: {override_reason}")
             self._event(db, task_id, f"started on {account_id} session {session_id}")
+        return self.task(task_id)
+
+    def bind_session(self, task_id: int, *, claim_session_id: str, session_id: str) -> dict[str, Any]:
+        """Replace a pre-launch claim id with the provider's real session id."""
+        with self._conn() as db:
+            self._task(db, task_id)
+            from .knowledge import assert_fresh_session
+
+            assert_fresh_session(db, task_id, session_id)
+            bound = db.execute(
+                """
+                UPDATE tasks SET session_id=?, heartbeat_at=?, updated_at=?
+                WHERE id=? AND session_id=? AND worker_status='running'
+                """,
+                (session_id, _now(), _now(), task_id, claim_session_id),
+            )
+            if bound.rowcount != 1:
+                raise ControlPlaneError("claimed", "the task claim changed before the session was bound")
+            self._event(db, task_id, f"claim {claim_session_id} bound to session {session_id}")
+        return self.task(task_id)
+
+    def release_start(
+        self,
+        task_id: int,
+        *,
+        session_id: str,
+        worker_status: str = "interrupted",
+        previous_session_id: str = "",
+        reason: str = "worker start failed",
+    ) -> dict[str, Any]:
+        """Undo a start whose worker never became usable.
+
+        Only the claim held by ``session_id`` is released, and the account slot
+        is returned exactly once even if this is called again.
+        """
+        if worker_status not in {"queued", "interrupted"}:
+            raise ControlPlaneError("invalid", "a released start returns to queued or interrupted")
+        with self._conn() as db:
+            task = self._task(db, task_id)
+            released = db.execute(
+                """
+                UPDATE tasks SET worker_status=?, session_id=?, updated_at=?
+                WHERE id=? AND session_id=? AND worker_status IN ('running', 'needs_input')
+                """,
+                (worker_status, previous_session_id, _now(), task_id, session_id),
+            )
+            if released.rowcount == 1:
+                if task["account_id"]:
+                    db.execute(RELEASE_SLOT_SQL, (task["account_id"],))
+                self._event(db, task_id, redact(f"start released ({reason}); slot returned"), level="warning")
         return self.task(task_id)
 
     def continue_task(self, task_id: int, *, account_id: str, session_id: str) -> dict[str, Any]:

@@ -12,7 +12,7 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -79,7 +79,7 @@ def _public(value: Any) -> Any:
     return json.loads(encoded)
 
 
-def _fail(exc: ControlPlaneError) -> None:
+def _fail(exc: ControlPlaneError) -> NoReturn:
     raise ToolError(f"{exc.code}: {exc}") from None
 
 
@@ -264,29 +264,41 @@ class VicoaMcp:
         except ControlPlaneError as exc:
             _fail(exc)
 
+    async def _discard_worker(self, key: int, worker: AntigravityTaskWorker) -> None:
+        """Forget a worker only once its process is gone."""
+        try:
+            await worker.aclose()
+        finally:
+            if worker.session is None and self.workers.get(key) is worker:
+                self.workers.pop(key, None)
+
     async def start_worker(self, task_id: int) -> dict[str, Any]:
         task = _task_or_refuse(self.plane, task_id)
-        if int(task_id) in self.workers:
+        key = int(task_id)
+        if key in self.workers:
             raise ToolError("state: worker already active")
         try:
             job = self.plane.job(int(task["job_id"]))
-            cwd = Path(str(job["project"])).resolve()
-            if not cwd.is_dir():
-                raise ToolError("worktree: job project directory does not exist")
-            worker = AntigravityTaskWorker(self.plane, int(task_id), cwd=cwd)
+        except ControlPlaneError as exc:
+            _fail(exc)
+        cwd = Path(str(job["project"])).resolve()
+        if not cwd.is_dir():
+            raise ToolError("worktree: job project directory does not exist")
+        worker = AntigravityTaskWorker(self.plane, key, cwd=cwd)
+        # Reserve the registry entry before the first await so a concurrent
+        # call in this process is refused instead of starting a second worker.
+        self.workers[key] = worker
+        try:
             state = await worker.start()
-            self.workers[int(task_id)] = worker
             if str(task.get("prompt") or "").strip():
                 await worker.deliver(str(task["prompt"]))
             delivered = await worker.deliver_queued()
             return _public({"state": worker.state(), "initial_state": state, "delivered": delivered})
         except ControlPlaneError as exc:
-            self.workers.pop(int(task_id), None)
+            await self._discard_worker(key, worker)
             _fail(exc)
-        except Exception:
-            worker = self.workers.pop(int(task_id), None)
-            if worker is not None:
-                await worker.aclose()
+        except BaseException:
+            await self._discard_worker(key, worker)
             raise
 
     async def finish_worker(self, task_id: int, checks: list[dict[str, Any]]) -> dict[str, Any]:

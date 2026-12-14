@@ -6,13 +6,18 @@ Stub sessions only: no Antigravity process, no network, no live profiles.
 from __future__ import annotations
 
 import asyncio
+import functools
 import subprocess
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
+from shared.control_plane import chatgpt_mcp
 from shared.control_plane.antigravity_worker import AntigravityTaskWorker
+from shared.control_plane.chatgpt_mcp import VicoaMcp
+from shared.control_plane.knowledge import Knowledge
 from shared.control_plane.store import ControlPlane, ControlPlaneError
 
 ACCOUNT = "vicoa-agy-1"
@@ -104,6 +109,15 @@ def _active(cp: ControlPlane) -> int:
     return int(cp.account(ACCOUNT)["active_workers"])
 
 
+def _adapter(cp: ControlPlane, monkeypatch: pytest.MonkeyPatch) -> VicoaMcp:
+    monkeypatch.setattr(
+        chatgpt_mcp,
+        "AntigravityTaskWorker",
+        functools.partial(AntigravityTaskWorker, session_factory=StubSession),
+    )
+    return VicoaMcp(cp)
+
+
 def test_failed_transport_retries_the_same_message_first(tmp_path: Path) -> None:  # R060
     async def run() -> None:
         cp, repo = _plane(tmp_path)
@@ -156,5 +170,66 @@ def test_failed_continuation_keeps_its_handoff(tmp_path: Path) -> None:  # R216
         assert [row["handoff_id"] for row in lineage].count(packet_id) == 1
         assert lineage[0]["session_id"] == session_a
         assert _active(cp) == 1
+
+    asyncio.run(run())
+
+
+def test_concurrent_starts_launch_one_worker(tmp_path: Path) -> None:  # R061
+    async def run() -> None:
+        cp, repo = _plane(tmp_path, max_workers=2)
+        task_id = _task(cp, repo, "race")
+        first, second = _worker(cp, task_id, repo), _worker(cp, task_id, repo)
+        results = await asyncio.gather(
+            first.start(account_id=ACCOUNT),
+            second.start(account_id=ACCOUNT),
+            return_exceptions=True,
+        )
+        errors = [item for item in results if isinstance(item, BaseException)]
+        assert len(errors) == 1
+        assert isinstance(errors[0], ControlPlaneError)
+        assert len(StubSession.starts) == 1
+        assert _active(cp) == 1
+        assert len(cp.knowledge.sessions(task_id)) == 1
+
+    asyncio.run(run())
+
+
+def test_concurrent_mcp_starts_deliver_the_prompt_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R061
+    async def run() -> None:
+        cp, repo = _plane(tmp_path, max_workers=2)
+        task_id = _task(cp, repo, "mcp-race", prompt="do the work")
+        adapter = _adapter(cp, monkeypatch)
+        results = await asyncio.gather(
+            adapter.start_worker(task_id),
+            adapter.start_worker(task_id),
+            return_exceptions=True,
+        )
+        errors = [item for item in results if isinstance(item, BaseException)]
+        assert len(errors) == 1 and isinstance(errors[0], ToolError)
+        assert len(StubSession.starts) == 1
+        assert StubSession.starts[0].delivered == ["do the work"]
+        assert _active(cp) == 1
+        assert list(adapter.workers) == [task_id]
+
+    asyncio.run(run())
+
+
+def test_context_failure_after_claim_leaves_no_phantom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # R215
+    async def run() -> None:
+        cp, repo = _plane(tmp_path)
+        task_id = _task(cp, repo, "phantom")
+
+        def broken(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("context builder failed")
+
+        monkeypatch.setattr(Knowledge, "build_context", broken)
+        with pytest.raises(RuntimeError):
+            await _worker(cp, task_id, repo).start(account_id=ACCOUNT)
+        assert StubSession.starts[0].close_calls == 1
+        task = cp.task(task_id)
+        assert task["worker_status"] == "queued"
+        assert task["startable"] is True
+        assert _active(cp) == 0
+        assert [row["status"] for row in cp.knowledge.sessions(task_id)] == ["failed"]
 
     asyncio.run(run())

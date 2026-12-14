@@ -12,6 +12,7 @@ and spend quota, so this adapter refuses those homes.
 from __future__ import annotations
 
 import subprocess
+import uuid
 from pathlib import Path
 
 from .store import LIVE_AGENT_CONTROL_DB, ControlPlane, ControlPlaneError
@@ -40,7 +41,14 @@ class LocalWorker:
         account_id = decision["account_id"]
         self._refuse_live_home(account_id)
         worktree = self._worktree(task_id, repo_path)
-        started = self.plane.start_task(task_id, account_id=account_id, session_id=f"local-{task_id}")
+        # A fresh id per launch, so a concurrent launch of the same task is
+        # refused by the claim instead of matching it idempotently.
+        session_id = f"local-{task_id}-{uuid.uuid4().hex[:12]}"
+        started = self.plane.start_task(
+            task_id,
+            account_id=account_id,
+            session_id=session_id,
+        )
         if started["worker_status"] != "running":
             raise ControlPlaneError("state", "worker did not enter running")
         try:
@@ -56,6 +64,16 @@ class LocalWorker:
         except subprocess.TimeoutExpired as exc:
             self.plane.crash_worker(task_id)
             raise ControlPlaneError("timeout", "local worker timed out") from exc
+        except (OSError, ValueError) as exc:
+            # The process never started: hand the task and the slot back once.
+            self.plane.release_start(
+                task_id,
+                session_id=session_id,
+                worker_status=task["worker_status"] if task["worker_status"] in {"queued", "interrupted"} else "interrupted",
+                previous_session_id=str(task["session_id"] or ""),
+                reason=f"launch failed: {type(exc).__name__}",
+            )
+            raise ControlPlaneError("launch_failed", f"local worker could not start: {type(exc).__name__}") from exc
         output = (proc.stdout or proc.stderr or "")[:4000]
         completed = self.plane.complete_worker(
             task_id,

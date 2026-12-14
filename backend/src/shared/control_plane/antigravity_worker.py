@@ -164,7 +164,11 @@ class AntigravityTaskWorker:
             system_prompt=system_prompt,
             process_env=self._process_env(str(account["runtime_home"])),
         )
-        await session.start()
+        try:
+            await session.start()
+        except BaseException:
+            await session.aclose()
+            raise
         session_id = str(session.conversation_id or "")
         if not session_id:
             await session.aclose()
@@ -185,9 +189,20 @@ class AntigravityTaskWorker:
                 "state", "the task is not ready to start a new worker"
             )
         chosen = self._choose_account(account_id)
-        session, client, session_id = await self._launch_process(chosen)
+        # Claim the task and the account slot before any process exists, so a
+        # concurrent start is refused instead of launching a second worker.
+        claim_id = f"claim-{self.task_id}-{uuid.uuid4().hex}"
+        self.plane.start_task(
+            self.task_id,
+            account_id=chosen,
+            session_id=claim_id,
+        )
+        owned = claim_id
+        session: AgentSession | None = None
+        session_id = ""
         registered = False
         try:
+            session, client, session_id = await self._launch_process(chosen)
             self.plane.knowledge.open_session(
                 self.task_id,
                 session_id,
@@ -195,9 +210,10 @@ class AntigravityTaskWorker:
                 provider="antigravity",
             )
             registered = True
-            self.plane.start_task(
-                self.task_id, account_id=chosen, session_id=session_id
+            self.plane.bind_session(
+                self.task_id, claim_session_id=claim_id, session_id=session_id
             )
+            owned = session_id
             pack = self.plane.knowledge.build_context(
                 self.task_id,
                 purpose="initial",
@@ -206,10 +222,19 @@ class AntigravityTaskWorker:
             )
             rendered = render_pack(pack, adapter="antigravity")
             session.system_prompt = rendered
-        except Exception:
-            if registered:
-                self.plane.knowledge.close_session(session_id, status="failed")
-            await session.aclose()
+        except BaseException:
+            try:
+                if registered:
+                    self.plane.knowledge.close_session(session_id, status="failed")
+                if session is not None:
+                    await session.aclose()
+            finally:
+                self.plane.release_start(
+                    self.task_id,
+                    session_id=owned,
+                    worker_status=str(task["worker_status"]),
+                    previous_session_id=str(task["session_id"] or ""),
+                )
             raise
         self.session = session
         self.client = client
